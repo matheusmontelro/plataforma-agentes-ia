@@ -2462,3 +2462,95 @@ class MetaWhatsAppCustomerWindow(Base):
             name="pk_meta_whatsapp_customer_windows",
         ),
     )
+
+
+class AgentWorkforceConversationMemory(Base):
+    """Durable Agents SDK session metadata for one workforce conversation."""
+
+    __tablename__ = "agent_workforce_conversation_memory"
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    session_key = Column(String(96), nullable=False)
+    company_id = Column(BigInteger, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False)
+    workforce_id = Column(
+        Integer,
+        ForeignKey("agent_workforces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel = Column(String(30), server_default="whatsapp", nullable=False)
+    contact_phone = Column(String(64), nullable=False)
+
+    summary_text = Column(Text, nullable=True)
+    business_state = Column(JSON, server_default="{}", nullable=False)
+    bootstrap_key = Column(String(128), nullable=True)
+    bootstrap_completed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    compacted_at = Column(TIMESTAMP(timezone=True), nullable=True)
+
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        TIMESTAMP(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    company = relationship("Company")
+    workforce = relationship("AgentWorkforce")
+    items = relationship(
+        "AgentWorkforceConversationItem",
+        back_populates="memory",
+        cascade="all, delete-orphan",
+        order_by="AgentWorkforceConversationItem.id",
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "session_key",
+            name="uq_aw_conversation_memory_session_key",
+        ),
+        UniqueConstraint(
+            "company_id",
+            "workforce_id",
+            "channel",
+            "contact_phone",
+            name="uq_aw_conversation_memory_identity",
+        ),
+        Index(
+            "idx_aw_conversation_memory_lookup",
+            "company_id",
+            "workforce_id",
+            "channel",
+            "contact_phone",
+        ),
+        Index("idx_aw_conversation_memory_updated", "updated_at"),
+    )
+
+
+class AgentWorkforceConversationItem(Base):
+    """One serialized Agents SDK input item belonging to a durable session."""
+
+    __tablename__ = "agent_workforce_conversation_items"
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    memory_id = Column(
+        BigInteger,
+        ForeignKey("agent_workforce_conversation_memory.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    item_data = Column(JSON, nullable=False)
+    source = Column(String(30), server_default="sdk", nullable=False)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+
+    memory = relationship("AgentWorkforceConversationMemory", back_populates="items")
+
+    __table_args__ = (
+        Index("idx_aw_conversation_items_memory", "memory_id", "id"),
+    )

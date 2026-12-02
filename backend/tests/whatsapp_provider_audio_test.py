@@ -13,7 +13,7 @@ from backend.integrations.waha_sdk import WAHAClient
 
 
 @contextmanager
-def _passthrough_company_operation(_company_id, db):
+def _passthrough_company_operation(_company_id, db, *, shared=False):
     yield db if db is not None else object()
 
 
@@ -94,7 +94,7 @@ def test_waha_send_contact_vcard_payload(monkeypatch):
     contacts = [
         {
             "fullName": "Cliente Exemplo",
-            "phoneNumber": "+55 00 00000-0000",
+            "phoneNumber": "+55 (00) 00000-0000",
             "whatsappId": "5500000000001",
             "vcard": "BEGIN:VCARD\nVERSION:3.0\nFN:Cliente Exemplo\nEND:VCARD",
         }
@@ -308,7 +308,7 @@ def test_send_contact_card_waha_uses_vcard_payload(monkeypatch):
     contacts = [
         {
             "fullName": "Cliente Exemplo",
-            "phoneNumber": "+55 00 00000-0000",
+            "phoneNumber": "+55 (00) 00000-0000",
             "vcard": "BEGIN:VCARD\nVERSION:3.0\nFN:Cliente Exemplo\nEND:VCARD",
         }
     ]

@@ -6,7 +6,7 @@ import pytest
 
 os.environ.setdefault("ENVIRONMENT", "development")
 os.environ.setdefault("CLIENT_TOKEN", "test-client-token")
-os.environ.setdefault("DATABASE_URL", "sqlite:////tmp/agentive-meta-cloud-test.db")
+os.environ.setdefault("DATABASE_URL", "sqlite:////tmp/whatsapp-meta-cloud-test.db")
 
 from backend.integrations import whatsapp_provider
 from backend.integrations.meta_whatsapp_cloud import (
@@ -117,7 +117,7 @@ def test_send_template_posts_exact_graph_button_components():
             "type": "button",
             "sub_type": "quick_reply",
             "index": "0",
-            "parameters": [{"type": "payload", "payload": "agentive_qr_hash"}],
+            "parameters": [{"type": "payload", "payload": "whatsapp_qr_hash"}],
         },
         {
             "type": "button",
@@ -330,7 +330,7 @@ def test_subscribe_app_sets_and_confirms_waba_callback_override():
             "data": [
                 {
                     "override_callback_uri": (
-                        "https://app.agentive.com.br/webhook/meta/whatsapp"
+                        "https://app.example.com/webhook/meta/whatsapp"
                     )
                 }
             ]
@@ -343,7 +343,7 @@ def test_subscribe_app_sets_and_confirms_waba_callback_override():
                         "name": "Sminy.ai",
                     },
                     "override_callback_uri": (
-                        "https://app.agentive.com.br/webhook/meta/whatsapp"
+                        "https://app.example.com/webhook/meta/whatsapp"
                     ),
                 },
                 {
@@ -365,7 +365,7 @@ def test_subscribe_app_sets_and_confirms_waba_callback_override():
         access_token="system-user-secret",
         waba_id="waba-123",
         override_callback_uri=(
-            "https://app.agentive.com.br/webhook/meta/whatsapp"
+            "https://app.example.com/webhook/meta/whatsapp"
         ),
         verify_token="verify-never-return",
     )
@@ -373,7 +373,7 @@ def test_subscribe_app_sets_and_confirms_waba_callback_override():
     assert result == {
         "success": True,
         "override_callback_uri": (
-            "https://app.agentive.com.br/webhook/meta/whatsapp"
+            "https://app.example.com/webhook/meta/whatsapp"
         ),
     }
     assert len(session.requests) == 2
@@ -385,7 +385,7 @@ def test_subscribe_app_sets_and_confirms_waba_callback_override():
     )
     assert override_request["json"] == {
         "override_callback_uri": (
-            "https://app.agentive.com.br/webhook/meta/whatsapp"
+            "https://app.example.com/webhook/meta/whatsapp"
         ),
         "verify_token": "verify-never-return",
     }
@@ -409,9 +409,9 @@ def test_subscribe_app_sets_and_confirms_waba_callback_override():
 @pytest.mark.parametrize(
     ("override_callback_uri", "verify_token"),
     [
-        ("https://app.agentive.com.br/webhook/meta/whatsapp", ""),
+        ("https://app.example.com/webhook/meta/whatsapp", ""),
         ("", "verify-never-return"),
-        ("http://app.agentive.com.br/webhook/meta/whatsapp", "token"),
+        ("http://app.example.com/webhook/meta/whatsapp", "token"),
     ],
 )
 def test_subscribe_app_rejects_incomplete_or_insecure_override(
@@ -448,7 +448,7 @@ def test_subscribe_app_redacts_verify_token_from_graph_error():
             access_token="system-user-secret",
             waba_id="waba-123",
             override_callback_uri=(
-                "https://app.agentive.com.br/webhook/meta/whatsapp"
+                "https://app.example.com/webhook/meta/whatsapp"
             ),
             verify_token="verify-never-return",
         )
@@ -479,7 +479,7 @@ def test_subscribe_app_rejects_callback_not_confirmed_by_readback():
             access_token="system-user-secret",
             waba_id="waba-123",
             override_callback_uri=(
-                "https://app.agentive.com.br/webhook/meta/whatsapp"
+                "https://app.example.com/webhook/meta/whatsapp"
             ),
             verify_token="verify-never-return",
         )
@@ -497,7 +497,7 @@ def test_subscribe_app_rejects_unconfirmed_override_response():
             access_token="system-user-secret",
             waba_id="waba-123",
             override_callback_uri=(
-                "https://app.agentive.com.br/webhook/meta/whatsapp"
+                "https://app.example.com/webhook/meta/whatsapp"
             ),
             verify_token="verify-never-return",
         )

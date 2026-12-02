@@ -87,8 +87,8 @@ def _locked_company_remote_operation(
         CompanyOperationalLockBusyError,
         CompanyOperationallyBlockedError,
         ensure_company_operational,
-        lock_refund_entities_for_operation,
-        lock_refund_entities_for_mutation,
+        lock_entities_for_mutation,
+        try_lock_entities_for_access,
     )
 
     owns_session = db is None
@@ -100,9 +100,9 @@ def _locked_company_remote_operation(
     try:
         try:
             lock_function = (
-                lock_refund_entities_for_operation
+                try_lock_entities_for_access
                 if shared
-                else lock_refund_entities_for_mutation
+                else lock_entities_for_mutation
             )
             lock_function(db, company_ids=[company_id])
             ensure_company_operational(db, company_id)
@@ -383,11 +383,11 @@ def _url_origin(value: str) -> Optional[tuple[str, str, int]]:
 
 
 def validate_waha_video_url(value: str, company_id: int) -> str:
-    """Accept only configured media origins and tenant-scoped Agentive paths.
+    """Accept only configured media origins and tenant-scoped platform paths.
 
     WAHA fetches remote video URLs from its own network. Passing an arbitrary
     user URL through to WAHA would therefore create an SSRF primitive. Normal
-    Agentive media URLs are allowed by default; administrators may explicitly
+    Platform media URLs are allowed by default; administrators may explicitly
     trust an additional CDN origin through ``WAHA_MEDIA_ALLOWED_ORIGINS``.
     """
 

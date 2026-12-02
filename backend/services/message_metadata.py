@@ -228,6 +228,7 @@ def resolve_waha_reply_to_id(
     company_id: int,
     contact_phone: str,
     reply_to: Any,
+    conversation_id: Optional[int] = None,
 ) -> Optional[str]:
     reply = normalize_reply_request(reply_to)
     if not reply:
@@ -240,32 +241,42 @@ def resolve_waha_reply_to_id(
     if candidate.startswith(("true_", "false_")):
         return candidate
 
+    conversation_filter = (
+        " AND conversation_id = :conversation_id"
+        if conversation_id is not None
+        else ""
+    )
+    query_params = {
+        "company_id": company_id,
+        "contact_phone": contact_phone,
+        "conversation_id": conversation_id,
+    }
     row = None
     if candidate.isdigit():
-        row = db.execute(text("""
+        row = db.execute(text(f"""
             SELECT zapi_message_id
             FROM messages
             WHERE company_id = :company_id
               AND contact_phone = :contact_phone
               AND id = :message_id
+              {conversation_filter}
             LIMIT 1
         """), {
-            "company_id": company_id,
-            "contact_phone": contact_phone,
+            **query_params,
             "message_id": int(candidate),
         }).fetchone()
 
     if not row:
-        row = db.execute(text("""
+        row = db.execute(text(f"""
             SELECT zapi_message_id
             FROM messages
             WHERE company_id = :company_id
               AND contact_phone = :contact_phone
               AND zapi_message_id = :message_id
+              {conversation_filter}
             LIMIT 1
         """), {
-            "company_id": company_id,
-            "contact_phone": contact_phone,
+            **query_params,
             "message_id": candidate,
         }).fetchone()
 

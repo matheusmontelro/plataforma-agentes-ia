@@ -4,7 +4,19 @@ import logging
 import time
 import subprocess
 import json
-from fastapi import APIRouter, Request, Depends, HTTPException, WebSocket, WebSocketDisconnect, Query
+from pathlib import Path
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from backend.integrations.waha_sdk import WAHAException  # Importação global para evitar UnboundLocalError
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
@@ -26,6 +38,7 @@ from backend.ws_manager import manager
 import uuid
 import secrets
 from backend.models import Message, Client, User, TeamPermission, ClientCompany, Contact
+from backend.runtime_settings import CHAT_MEMORY_DIR, app_slug
 from backend.db import get_db
 from backend.ws_manager import manager
 from backend.prompt.llm.llm_manager import create_llm_chain_with_memory
@@ -41,13 +54,17 @@ from backend.prompt.memory.memory_manager import (
 )
 from backend.prompt.memory.memory_manager import append_message_to_chat_file
 from backend.config import CLIENT_TOKEN, WAHA_API_KEY, WAHA_BASE_URL
-from backend.runtime_settings import app_slug
 from backend.services.message_metadata import (
+    mark_local_message_delivery_failed,
     message_metadata_for_response,
     normalize_reply_request,
     resolve_waha_reply_to_id,
     update_message_delivery_status,
     update_message_reactions,
+)
+from backend.services.waha_webhook_security import (
+    WahaWebhookSecurityConfigurationError,
+    waha_webhook_custom_headers,
 )
 from backend.services.company_access_control import (
     CompanyOperationalLockBusyError,
@@ -55,7 +72,6 @@ from backend.services.company_access_control import (
     ensure_company_operational,
     lock_entities_for_mutation,
 )
-from backend.runtime_settings import CHAT_MEMORY_DIR
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +85,325 @@ logger.addHandler(ch)
 load_dotenv()
 
 router = APIRouter()
+MAX_META_OUTBOUND_MEDIA_BYTES = int(
+    os.getenv("META_WHATSAPP_MAX_MEDIA_BYTES", str(64 * 1024 * 1024))
+)
+
+
+def _company_uses_meta_cloud(db: Session, company_id: int) -> bool:
+    from backend.services.meta_whatsapp_connection_service import (
+        get_active_company_whatsapp_cloud_integration,
+    )
+
+    return get_active_company_whatsapp_cloud_integration(
+        db,
+        int(company_id),
+    ) is not None
+
+
+def _require_meta_freeform_window(
+    db: Session,
+    *,
+    client_id: int,
+    company_id: int,
+    phone: str,
+    conversation_context: Optional[Any] = None,
+) -> None:
+    """Bloqueia mensagem livre quando a janela Meta oficial estiver fechada."""
+
+    from backend.services import meta_whatsapp_connection_service as connection_service
+    from backend.services.meta_whatsapp_chat_service import (
+        ensure_freeform_window_open,
+        get_customer_service_window,
+    )
+
+    try:
+        if conversation_context is None:
+            ensure_freeform_window_open(
+                db,
+                client_id=client_id,
+                company_id=company_id,
+                phone=phone,
+            )
+            return
+        if conversation_context.provider != "meta_cloud":
+            return
+
+        from backend.models import WhatsAppCloudIntegration
+
+        integration = db.query(WhatsAppCloudIntegration).filter(
+            WhatsAppCloudIntegration.company_id == int(company_id),
+            WhatsAppCloudIntegration.phone_number_id
+            == conversation_context.external_account_id,
+            WhatsAppCloudIntegration.status == "active",
+            WhatsAppCloudIntegration.webhook_subscription_status == "subscribed",
+        ).one_or_none()
+        if integration is None:
+            raise connection_service.MetaWhatsAppConflictError(
+                "A conexão oficial desta conversa não está ativa"
+            )
+        window = get_customer_service_window(
+            db,
+            client_id=client_id,
+            company_id=company_id,
+            phone=phone,
+            integration=integration,
+        )
+        if not window["is_open"]:
+            raise connection_service.MetaWhatsAppConflictError(
+                "A janela de atendimento de 24 horas está fechada; envie um template aprovado"
+            )
+    except connection_service.MetaWhatsAppConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except connection_service.MetaWhatsAppValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+def _resolve_outbound_conversation_context(
+    db: Session,
+    *,
+    client_id: int,
+    company_id: int,
+    phone: str,
+    conversation_id: Optional[int],
+) -> Optional[Any]:
+    """Valida que o ID explícito pertence ao tenant e ao telefone enviados."""
+
+    from backend.services.whatsapp_conversation_service import (
+        WhatsAppConversationError,
+        resolve_inbound_conversation,
+        require_conversation,
+    )
+
+    if conversation_id is None:
+        if not hasattr(db, "query"):
+            # Compatibilidade com adaptadores legados/test doubles; sessões
+            # SQLAlchemy reais materializam a conversa padrão abaixo.
+            return None
+        contact = db.query(Contact).filter(
+            Contact.client_id == int(client_id),
+            Contact.company_id == int(company_id),
+            Contact.phone == str(phone),
+        ).one_or_none()
+        if contact is None:
+            return None
+
+        from backend.integrations.whatsapp_provider import WhatsAppConfig
+
+        config = WhatsAppConfig.from_company(int(company_id), db)
+        if (
+            config is not None
+            and config.config.get("implicit_selection_ambiguous") is True
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Mais de um canal WhatsApp está ativo. Informe a conversa "
+                    "ou o canal de envio."
+                ),
+            )
+        if config is None or config.provider not in {"waha", "meta_cloud"}:
+            return None
+        external_account_id = str(
+            config.config.get("external_account_id")
+            or config.config.get("phone_number_id")
+            or config.config.get("session_name")
+            or ""
+        ).strip()
+        if not external_account_id:
+            return None
+        return resolve_inbound_conversation(
+            db,
+            company_id=int(company_id),
+            client_id=int(client_id),
+            contact_id=int(contact.id),
+            provider=config.provider,
+            external_account_id=external_account_id,
+            display_phone_number=config.config.get("display_phone_number"),
+            display_name=config.config.get("verified_name"),
+        )
+
+    try:
+        context = require_conversation(
+            db,
+            conversation_id=int(conversation_id),
+            company_id=int(company_id),
+            client_id=int(client_id),
+        )
+    except (WhatsAppConversationError, TypeError, ValueError):
+        raise HTTPException(status_code=404, detail="Conversa WhatsApp não encontrada") from None
+
+    requested_phone = "".join(character for character in str(phone or "") if character.isdigit())
+    context_phone = "".join(
+        character for character in str(context.contact_phone or "") if character.isdigit()
+    )
+    if not requested_phone or requested_phone != context_phone:
+        raise HTTPException(
+            status_code=409,
+            detail="A conversa WhatsApp não corresponde ao contato informado",
+        )
+    return context
+
+
+def _touch_outbound_conversation(
+    db: Session,
+    conversation_context: Optional[Any],
+) -> None:
+    if conversation_context is None:
+        return
+    db.execute(
+        text(
+            """
+            UPDATE whatsapp_conversations
+               SET last_message_at = NOW(), updated_at = NOW()
+             WHERE id = :conversation_id
+               AND company_id = :company_id
+               AND client_id = :client_id
+            """
+        ),
+        {
+            "conversation_id": conversation_context.conversation_id,
+            "company_id": conversation_context.company_id,
+            "client_id": conversation_context.client_id,
+        },
+    )
+
+
+def _validate_meta_outbound_media_size(content: bytes) -> bytes:
+    if not content:
+        raise HTTPException(status_code=400, detail="Arquivo de mídia vazio")
+    if len(content) > MAX_META_OUTBOUND_MEDIA_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Arquivo de mídia excede o limite da conexão oficial",
+        )
+    return content
+
+
+def _resolve_meta_outbound_local_path(
+    raw_path: str,
+    *,
+    client_id: int,
+    company_id: int,
+) -> str:
+    """Resolve somente arquivos pertencentes ao tenant autenticado."""
+    from backend.integrations.whatsapp_provider import MEDIA_BASE_PATH
+
+    media_root = Path(MEDIA_BASE_PATH).resolve()
+    tenant_root = (
+        media_root / f"client_{int(client_id)}" / f"company_{int(company_id)}"
+    ).resolve()
+    candidate = (media_root / str(raw_path or "")).resolve()
+    try:
+        candidate.relative_to(tenant_root)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Caminho de mídia inválido para esta empresa",
+        ) from None
+    if not candidate.is_file():
+        raise HTTPException(status_code=400, detail="Arquivo local não encontrado")
+    try:
+        file_size = candidate.stat().st_size
+    except OSError:
+        raise HTTPException(status_code=400, detail="Arquivo local indisponível") from None
+    if file_size <= 0 or file_size > MAX_META_OUTBOUND_MEDIA_BYTES:
+        raise HTTPException(
+            status_code=413 if file_size > MAX_META_OUTBOUND_MEDIA_BYTES else 400,
+            detail=(
+                "Arquivo de mídia excede o limite da conexão oficial"
+                if file_size > MAX_META_OUTBOUND_MEDIA_BYTES
+                else "Arquivo de mídia vazio"
+            ),
+        )
+    return str(candidate)
+
+
+def _reject_meta_external_media_url(value: str) -> None:
+    if str(value or "").startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "A conexão oficial não aceita mídia por URL externa; "
+                "envie o arquivo pelo WhatsApp"
+            ),
+        )
+
+
+def _read_limited_upload(upload: UploadFile, *, limit: int) -> bytes:
+    """Lê upload multipart em blocos e interrompe antes de ultrapassar o limite."""
+
+    chunks = bytearray()
+    while True:
+        chunk = upload.file.read(min(1024 * 1024, limit + 1 - len(chunks)))
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > limit:
+            limit_megabytes = limit / (1024 * 1024)
+            formatted_limit = (
+                str(int(limit_megabytes))
+                if limit_megabytes.is_integer()
+                else f"{limit_megabytes:.1f}"
+            )
+            raise HTTPException(
+                status_code=413,
+                detail=f"Documento excede o limite de {formatted_limit} MB",
+            )
+    if not chunks:
+        raise HTTPException(status_code=400, detail="Documento vazio")
+    return bytes(chunks)
+
+
+def _validate_document_signature(content: bytes, mimetype: str) -> None:
+    """Rejeita divergências óbvias entre o MIME permitido e o conteúdo."""
+
+    if mimetype == "application/pdf" and not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=415, detail="O arquivo informado não é um PDF válido")
+    if mimetype.startswith("application/vnd.openxmlformats-officedocument"):
+        if not content.startswith(b"PK"):
+            raise HTTPException(status_code=415, detail="Documento Office inválido")
+    if mimetype in {
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+    } and not content.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
+        raise HTTPException(status_code=415, detail="Documento Office inválido")
+    if mimetype == "text/plain":
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(
+                status_code=415,
+                detail="Arquivo de texto deve estar em UTF-8",
+            ) from None
+
+
+def _store_private_meta_outbound_media(
+    company_id: int,
+    filename: str,
+    content: bytes,
+    mimetype: str,
+) -> str:
+    """Persiste mídia oficial no storage privado com erro HTTP estável."""
+
+    from backend.integrations.whatsapp_provider import _store_meta_outbound_media
+    from backend.services.meta_whatsapp_media_storage import (
+        MetaWhatsAppMediaQuotaError,
+    )
+
+    try:
+        return _store_meta_outbound_media(
+            company_id,
+            filename,
+            content,
+            mimetype,
+        )
+    except MetaWhatsAppMediaQuotaError:
+        raise HTTPException(
+            status_code=507,
+            detail="A quota privada de mídia desta empresa está cheia",
+        ) from None
 
 
 def _build_dynamic_contact_visibility_filter(db: Session, user: Union[Client, User]) -> str:
@@ -161,15 +496,18 @@ class WhatsAppSendImageBody(BaseModel):
     messageId: Optional[str] = None
     delayMessage: Optional[int] = None
     localMessageId: Optional[str] = None
+    conversationId: Optional[int] = None
 
 class WhatsAppSendAudioBody(BaseModel):
     phone: str
     audio: str
+    voice: Optional[bool] = False
     viewOnce: Optional[bool] = False
     localMessageId: Optional[str] = None
     delayMessage: Optional[int] = None
     delayTyping: Optional[int] = None
     waveform: Optional[bool] = True
+    conversationId: Optional[int] = None
 
 class WhatsAppSendVideoBody(BaseModel):
     phone: str
@@ -181,17 +519,20 @@ class WhatsAppSendVideoBody(BaseModel):
     delayTyping: Optional[int] = None
     asyncUpload: Optional[bool] = None
     localMessageId: Optional[str] = None
+    conversationId: Optional[int] = None
 
 class WhatsAppSendTextBody(BaseModel):
     phone: str
     message: str
     localMessageId: Optional[str] = None
     replyTo: Optional[Dict[str, Any]] = None
+    conversationId: Optional[int] = None
 
 class WhatsAppReactionBody(BaseModel):
     phone: str
     messageId: str
     reaction: str = ""
+    conversationId: Optional[int] = None
 
 
 def _is_waha_session_not_found_error(error: Exception) -> bool:
@@ -200,7 +541,7 @@ def _is_waha_session_not_found_error(error: Exception) -> bool:
 
 
 def _lock_operational_whatsapp_company(db: Session, company_id: int) -> None:
-    """Serialize a WAHA side effect with company state changes and revalidate."""
+    """Serialize a WAHA side effect with refund offboarding and revalidate."""
     lock_entities_for_mutation(db, company_ids=[company_id])
     try:
         ensure_company_operational(db, company_id)
@@ -279,7 +620,9 @@ def append_message_to_chat_file_with_prefix(company_id: int, contact_phone: str,
     """
     Função auxiliar para gravar diretamente no .txt com um prefixo.
     """
-    BASE_PATH = CHAT_MEMORY_DIR
+    from pathlib import Path
+
+    BASE_PATH = Path(CHAT_MEMORY_DIR)
     file_name = f"chatmemory_{company_id}_{contact_phone}.txt"
     file_path = BASE_PATH / file_name
 
@@ -488,7 +831,8 @@ def process_audio_transcription(audio_base64: str, company_id: int, contact_phon
                 timestamp_str = now_dt.strftime("%d/%m/%Y %H:%M")
 
                 # Escreve diretamente no arquivo de memória com o formato correto
-                BASE_PATH = CHAT_MEMORY_DIR
+                from pathlib import Path
+                BASE_PATH = Path(CHAT_MEMORY_DIR)
                 file_name = f"chatmemory_{company_id}_{contact_phone}.txt"
                 file_path = BASE_PATH / file_name
 
@@ -703,12 +1047,34 @@ def send_text(
       - body json: { phone, message }
     Exemplo de chamada:
       POST /webhook/send-text?client_id=6&company_id=1
-      { "phone": "5500000000007", "message": "Olá!" }
+      { "phone": "14155550103", "message": "Olá!" }
     """
     _require_whatsapp_scope(user, client_id, company_id, db)
+    conversation_context = _resolve_outbound_conversation_context(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_id=body.conversationId,
+    )
+    _require_meta_freeform_window(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_context=conversation_context,
+    )
 
     reply_metadata = normalize_reply_request(body.replyTo)
-    provider_reply_to = resolve_waha_reply_to_id(db, company_id, body.phone, body.replyTo)
+    provider_reply_to = resolve_waha_reply_to_id(
+        db,
+        company_id,
+        body.phone,
+        body.replyTo,
+        conversation_id=(
+            conversation_context.conversation_id if conversation_context else None
+        ),
+    )
 
     # 1) Registrar no BD (PRIMEIRO) para garantir persistência e permitir ACK posterior
     inserted_message_id = None
@@ -716,10 +1082,12 @@ def send_text(
         inserted = db.execute(text("""
             INSERT INTO messages
                (client_id, company_id, contact_phone, message_type, content,
-                sender_phone, sender_name, from_me, delivery_status, reply_to)
+                sender_phone, sender_name, from_me, delivery_status, reply_to,
+                conversation_id)
             VALUES
                (:client_id, :company_id, :contact_phone, :message_type, :content,
-                :sender_phone, :sender_name, :from_me, :delivery_status, CAST(:reply_to AS JSONB))
+                :sender_phone, :sender_name, :from_me, :delivery_status,
+                CAST(:reply_to AS JSONB), :conversation_id)
             RETURNING id
         """), {
             "client_id": client_id,        # <-- agora vem do query param
@@ -732,8 +1100,12 @@ def send_text(
             "from_me": True,
             "delivery_status": "sending",
             "reply_to": json.dumps(reply_metadata) if reply_metadata else None,
+            "conversation_id": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
         }).fetchone()
         inserted_message_id = inserted.id if inserted else None
+        _touch_outbound_conversation(db, conversation_context)
         db.commit()
     except Exception as e:
         logger.error(f"[send_text] Erro ao salvar mensagem no banco: {e}")
@@ -748,9 +1120,20 @@ def send_text(
             company_id=company_id,
             phone=body.phone,
             message=body.message,
-            db=None,  # Não salvar novamente
+            db=db,
             human_mode=True,
-            reply_to=provider_reply_to
+            reply_to=provider_reply_to,
+            persist_message=False,
+            conversation_id=(
+                conversation_context.conversation_id if conversation_context else None
+            ),
+            before_provider_request=lambda: _require_meta_freeform_window(
+                db,
+                client_id=client_id,
+                company_id=company_id,
+                phone=body.phone,
+                conversation_context=conversation_context,
+            ),
         )
 
         provider_message_id = result.get("id") or result.get("messageId")
@@ -776,6 +1159,12 @@ def send_text(
                 ack_name="SERVER",
                 local_message_id=body.localMessageId,
                 publish=True,
+                provider=str(result.get("provider") or "waha"),
+                conversation_id=(
+                    conversation_context.conversation_id
+                    if conversation_context
+                    else None
+                ),
             )
 
         return {
@@ -784,18 +1173,19 @@ def send_text(
             "dbMessageId": inserted_message_id,
             "messageId": provider_message_id,
             "providerMessageId": provider_message_id,
+            "conversationId": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
         }
     except Exception as e:
         logger.error(f"[send_text] Erro ao enviar para provedor: {e}")
         if inserted_message_id:
             try:
-                db.execute(text("""
-                    UPDATE messages
-                    SET delivery_status = 'failed',
-                        delivery_status_updated_at = NOW()
-                    WHERE id = :id
-                """), {"id": inserted_message_id})
-                db.commit()
+                mark_local_message_delivery_failed(
+                    db,
+                    company_id=company_id,
+                    message_db_id=inserted_message_id,
+                )
             except Exception:
                 db.rollback()
         # A mensagem já está salva, então apenas repassamos o erro para o frontend saber
@@ -815,11 +1205,20 @@ def send_message_reaction(
     Use reaction="" para remover a reação atual.
     """
     _require_whatsapp_scope(user, client_id, company_id, db)
+    conversation_context = _resolve_outbound_conversation_context(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_id=body.conversationId,
+    )
 
     provider_message_id = resolve_waha_reply_to_id(db, company_id, body.phone, {
         "id": body.messageId,
         "providerMessageId": body.messageId,
-    })
+    }, conversation_id=(
+        conversation_context.conversation_id if conversation_context else None
+    ))
     if not provider_message_id:
         raise HTTPException(status_code=400, detail="Mensagem sem ID WAHA para reagir.")
 
@@ -832,6 +1231,9 @@ def send_message_reaction(
             "reaction": body.reaction,
         },
         db=db,
+        conversation_id=(
+            conversation_context.conversation_id if conversation_context else None
+        ),
     )
     update_payload = update_message_reactions(
         db=db,
@@ -841,6 +1243,12 @@ def send_message_reaction(
         actor_id="me",
         from_me=True,
         publish=True,
+        provider=str(result.get("provider") or "waha"),
+        conversation_id=(
+            conversation_context.conversation_id
+            if conversation_context
+            else None
+        ),
     )
     return {
         "message": "Reação atualizada com sucesso!",
@@ -866,6 +1274,25 @@ def send_image(
     Body: { phone, image, caption?, ... }
     """
     _require_whatsapp_scope(user, client_id, company_id, db)
+    conversation_context = _resolve_outbound_conversation_context(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_id=body.conversationId,
+    )
+    _require_meta_freeform_window(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_context=conversation_context,
+    )
+    uses_meta_cloud = (
+        conversation_context.provider == "meta_cloud"
+        if conversation_context is not None
+        else _company_uses_meta_cloud(db, company_id)
+    )
 
     # Importar o tracker de mensagens
     from backend.integrations.message_tracker import message_tracker
@@ -892,7 +1319,11 @@ def send_image(
         # Base64: data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ...
         base64_data = body.image.split(',')[1]
         image_bytes = base64.b64decode(base64_data)
+        if uses_meta_cloud:
+            image_bytes = _validate_meta_outbound_media_size(image_bytes)
     elif body.image.startswith('http'):
+        if uses_meta_cloud:
+            _reject_meta_external_media_url(body.image)
         # URL: fazer download
         try:
             response = requests.get(body.image)
@@ -905,7 +1336,15 @@ def send_image(
         # Caminho local relativo (ex: client_1/company_1/image/file.jpg)
         # Caminho local relativo (ex: client_1/company_1/image/file.jpg)
         from backend.integrations.whatsapp_provider import MEDIA_BASE_PATH
-        potential_path = os.path.join(MEDIA_BASE_PATH, body.image)
+        potential_path = (
+            _resolve_meta_outbound_local_path(
+                body.image,
+                client_id=client_id,
+                company_id=company_id,
+            )
+            if uses_meta_cloud
+            else os.path.join(MEDIA_BASE_PATH, body.image)
+        )
         logger.info(f"[send-image] Debug: BASE={MEDIA_BASE_PATH}, IMAGE={body.image}, POTENTIAL={potential_path}")
 
         if os.path.exists(potential_path):
@@ -918,24 +1357,53 @@ def send_image(
     if not image_bytes and not image_path:
         raise HTTPException(status_code=400, detail="Formato de imagem inválido")
 
+    persisted_image_content = body.image
+    if uses_meta_cloud:
+        from backend.integrations.whatsapp_provider import (
+            _detect_media_mimetype,
+            _read_media_bytes,
+        )
+
+        image_bytes = _read_media_bytes(
+            image_bytes,
+            image_path,
+            "Imagem",
+            db=db,
+            company_id=company_id,
+        )
+        image_mimetype = _detect_media_mimetype("image", image_bytes, image_path)
+        persisted_image_content = _store_private_meta_outbound_media(
+            company_id,
+            Path(image_path).name if image_path else "image",
+            image_bytes,
+            image_mimetype,
+        )
+        # O provider recebe os bytes já validados; não precisa reabrir caminho.
+        image_path = None
+
     # 1) Registrar no BD (PRIMEIRO)
     inserted_message_id = None
     try:
         inserted = db.execute(text("""
             INSERT INTO messages
                (client_id, company_id, contact_phone, message_type, content,
-                sender_phone, sender_name, from_me, delivery_status)
+                sender_phone, sender_name, from_me, delivery_status,
+                conversation_id)
             VALUES
                (:client_id, :company_id, :contact_phone, 'image', :content,
-                'me', 'Você', true, 'sending')
+                'me', 'Você', true, 'sending', :conversation_id)
             RETURNING id
         """), {
             "client_id": client_id,
             "company_id": company_id,
             "contact_phone": body.phone,
-            "content": body.image  # salvando o link/base64 original
+            "content": persisted_image_content,
+            "conversation_id": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
         }).fetchone()
         inserted_message_id = inserted.id if inserted else None
+        _touch_outbound_conversation(db, conversation_context)
         db.commit()
     except Exception as e:
         logger.error(f"[send_image] Erro ao salvar mensagem no banco: {e}")
@@ -950,8 +1418,19 @@ def send_image(
             phone=body.phone,
             image_bytes=image_bytes,
             image_path=image_path,
-            db=None,  # Não salvar novamente
-            caption=body.caption
+            db=db,
+            caption=body.caption,
+            persist_message=False,
+            conversation_id=(
+                conversation_context.conversation_id if conversation_context else None
+            ),
+            before_provider_request=lambda: _require_meta_freeform_window(
+                db,
+                client_id=client_id,
+                company_id=company_id,
+                phone=body.phone,
+                conversation_context=conversation_context,
+            ),
         )
 
         provider_message_id = result.get("id") or result.get("messageId")
@@ -977,26 +1456,39 @@ def send_image(
                 ack_name="SERVER",
                 local_message_id=body.localMessageId,
                 publish=True,
+                provider=str(result.get("provider") or "waha"),
+                conversation_id=(
+                    conversation_context.conversation_id
+                    if conversation_context
+                    else None
+                ),
             )
 
-        return {
+        response_payload = {
             "message": "Imagem enviada com sucesso!",
             "response": result,
             "dbMessageId": inserted_message_id,
             "messageId": provider_message_id,
             "providerMessageId": provider_message_id,
+            "conversationId": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
         }
+        if uses_meta_cloud:
+            response_payload["image"] = {
+                "url": persisted_image_content,
+                "mimeType": image_mimetype,
+            }
+        return response_payload
     except Exception as e:
         logger.error(f"[send_image] Erro ao enviar para provedor: {e}")
         if inserted_message_id:
             try:
-                db.execute(text("""
-                    UPDATE messages
-                    SET delivery_status = 'failed',
-                        delivery_status_updated_at = NOW()
-                    WHERE id = :id
-                """), {"id": inserted_message_id})
-                db.commit()
+                mark_local_message_delivery_failed(
+                    db,
+                    company_id=company_id,
+                    message_db_id=inserted_message_id,
+                )
             except Exception:
                 db.rollback()
         raise e
@@ -1017,6 +1509,25 @@ def send_audio(
     Envia áudio (URL/base64) usando WAHA.
     """
     _require_whatsapp_scope(user, client_id, company_id, db)
+    conversation_context = _resolve_outbound_conversation_context(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_id=body.conversationId,
+    )
+    _require_meta_freeform_window(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_context=conversation_context,
+    )
+    uses_meta_cloud = (
+        conversation_context.provider == "meta_cloud"
+        if conversation_context is not None
+        else _company_uses_meta_cloud(db, company_id)
+    )
     import base64
 
     # Extrair bytes do áudio (base64 ou URL)
@@ -1028,7 +1539,11 @@ def send_audio(
         # Base64: data:audio/webm;base64,GkXf...
         base64_data = body.audio.split(',')[1]
         audio_bytes = base64.b64decode(base64_data)
+        if uses_meta_cloud:
+            audio_bytes = _validate_meta_outbound_media_size(audio_bytes)
     elif body.audio.startswith('http'):
+        if uses_meta_cloud:
+            _reject_meta_external_media_url(body.audio)
         # URL: fazer download
         try:
             import requests
@@ -1041,7 +1556,15 @@ def send_audio(
     else:
         # Caminho local relativo (ex: client_1/company_1/audio/file.mp3)
         from backend.integrations.whatsapp_provider import MEDIA_BASE_PATH
-        potential_path = os.path.join(MEDIA_BASE_PATH, body.audio)
+        potential_path = (
+            _resolve_meta_outbound_local_path(
+                body.audio,
+                client_id=client_id,
+                company_id=company_id,
+            )
+            if uses_meta_cloud
+            else os.path.join(MEDIA_BASE_PATH, body.audio)
+        )
         if os.path.exists(potential_path):
              audio_path = potential_path
              logger.info(f"[send-audio] Caminho local detectado: {audio_path}")
@@ -1052,24 +1575,58 @@ def send_audio(
     if not audio_bytes and not audio_path:
         raise HTTPException(status_code=400, detail="Formato de áudio inválido")
 
+    persisted_audio_content = body.audio
+    if uses_meta_cloud:
+        from backend.integrations.whatsapp_provider import (
+            _detect_media_mimetype,
+            _read_media_bytes,
+        )
+
+        audio_bytes = _read_media_bytes(
+            audio_bytes,
+            audio_path,
+            "Audio",
+            db=db,
+            company_id=company_id,
+        )
+        audio_mimetype = _detect_media_mimetype(
+            "audio",
+            audio_bytes,
+            audio_path,
+        )
+        persisted_audio_content = _store_private_meta_outbound_media(
+            company_id,
+            Path(audio_path).name if audio_path else "audio",
+            audio_bytes,
+            audio_mimetype,
+        )
+        # O provider recebe bytes validados e não reabre o caminho nem duplica
+        # a persistência privada.
+        audio_path = None
+
     # 1) Salvar no banco de dados (PRIMEIRO)
     inserted_message_id = None
     try:
         inserted = db.execute(text("""
             INSERT INTO messages
                (client_id, company_id, contact_phone, message_type, content,
-                sender_phone, sender_name, from_me, delivery_status)
+                sender_phone, sender_name, from_me, delivery_status,
+                conversation_id)
             VALUES
                (:client_id, :company_id, :contact_phone, 'audio', :content,
-                'me', 'Você', true, 'sending')
+                'me', 'Você', true, 'sending', :conversation_id)
             RETURNING id
         """), {
             "client_id": client_id,
             "company_id": company_id,
             "contact_phone": body.phone,
-            "content": body.audio  # Salvar o áudio original
+            "content": persisted_audio_content,
+            "conversation_id": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
         }).fetchone()
         inserted_message_id = inserted.id if inserted else None
+        _touch_outbound_conversation(db, conversation_context)
         db.commit()
     except Exception as e:
         logger.error(f"[send_audio] Erro ao salvar mensagem no banco: {e}")
@@ -1084,10 +1641,27 @@ def send_audio(
             phone=body.phone,
             audio_bytes=audio_bytes,
             audio_path=audio_path,
-            db=None  # Não salvar novamente
+            db=db,
+            persist_message=False,
+            voice=bool(body.voice),
+            conversation_id=(
+                conversation_context.conversation_id if conversation_context else None
+            ),
+            before_provider_request=lambda: _require_meta_freeform_window(
+                db,
+                client_id=client_id,
+                company_id=company_id,
+                phone=body.phone,
+                conversation_context=conversation_context,
+            ),
         )
 
         provider_message_id = result.get("id") or result.get("messageId")
+        if uses_meta_cloud and not provider_message_id:
+            raise HTTPException(
+                status_code=502,
+                detail="A Meta não retornou o ID da mensagem",
+            )
         if provider_message_id and inserted_message_id:
             db.execute(text("""
                 UPDATE messages
@@ -1110,29 +1684,276 @@ def send_audio(
                 ack_name="SERVER",
                 local_message_id=body.localMessageId,
                 publish=True,
+                provider=str(result.get("provider") or "waha"),
+                conversation_id=(
+                    conversation_context.conversation_id
+                    if conversation_context
+                    else None
+                ),
             )
 
-        return {
+        response_payload = {
             "message": "Áudio enviado com sucesso!",
             "response": result,
             "dbMessageId": inserted_message_id,
             "messageId": provider_message_id,
             "providerMessageId": provider_message_id,
+            "conversationId": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
         }
+        if uses_meta_cloud:
+            response_payload["audio"] = {
+                "url": persisted_audio_content,
+                "mimeType": audio_mimetype,
+            }
+        return response_payload
     except Exception as e:
         logger.error(f"[send_audio] Erro ao enviar para provedor: {e}")
         if inserted_message_id:
             try:
-                db.execute(text("""
-                    UPDATE messages
-                    SET delivery_status = 'failed',
-                        delivery_status_updated_at = NOW()
-                    WHERE id = :id
-                """), {"id": inserted_message_id})
-                db.commit()
+                mark_local_message_delivery_failed(
+                    db,
+                    company_id=company_id,
+                    message_db_id=inserted_message_id,
+                )
             except Exception:
                 db.rollback()
         raise e
+
+
+@router.post("/send-file")
+def send_file(
+    phone: str = Form(...),
+    file: UploadFile = File(...),
+    filename: Optional[str] = Form(None),
+    mimeType: Optional[str] = Form(None),
+    caption: Optional[str] = Form(None),
+    localMessageId: Optional[str] = Form(None),
+    conversationId: Optional[int] = Form(None),
+    client_id: int = Query(..., description="Client ID do master ou user"),
+    company_id: int = Query(..., description="Company ID"),
+    db: Session = Depends(get_db),
+    user: Union[Client, User] = Depends(get_current_user),
+):
+    """Envia documento multipart pela conta da conversa selecionada."""
+
+    _require_whatsapp_scope(user, client_id, company_id, db)
+    explicit_conversation_id = (
+        conversationId if isinstance(conversationId, (int, str)) else None
+    )
+    conversation_context = _resolve_outbound_conversation_context(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=phone,
+        conversation_id=explicit_conversation_id,
+    )
+    if conversation_context is not None and conversation_context.provider == "legacy":
+        raise HTTPException(
+            status_code=409,
+            detail="O histórico anterior não possui uma conexão ativa para envio",
+        )
+    uses_meta_cloud = (
+        conversation_context.provider == "meta_cloud"
+        if conversation_context is not None
+        else _company_uses_meta_cloud(db, company_id)
+    )
+    _require_meta_freeform_window(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=phone,
+        conversation_context=conversation_context,
+    )
+
+    from backend.integrations.whatsapp_provider import (
+        MAX_WAHA_DOCUMENT_BYTES,
+        normalize_waha_document_mimetype,
+        sanitize_document_filename,
+        send_document,
+        validate_document_mimetype,
+    )
+
+    safe_filename = sanitize_document_filename(filename or file.filename or "document")
+    supplied_mimetype = mimeType or file.content_type or ""
+    if uses_meta_cloud:
+        clean_mimetype = validate_document_mimetype(
+            supplied_mimetype,
+            safe_filename,
+        )
+        content = _read_limited_upload(
+            file,
+            limit=MAX_META_OUTBOUND_MEDIA_BYTES,
+        )
+        _validate_document_signature(content, clean_mimetype)
+    else:
+        clean_mimetype = normalize_waha_document_mimetype(
+            supplied_mimetype,
+            safe_filename,
+        )
+        content = _read_limited_upload(
+            file,
+            limit=MAX_WAHA_DOCUMENT_BYTES,
+        )
+    private_media_url = (
+        _store_private_meta_outbound_media(
+            company_id,
+            safe_filename,
+            content,
+            clean_mimetype,
+        )
+        if uses_meta_cloud
+        else None
+    )
+    stored_content = json.dumps(
+        {
+            "url": private_media_url,
+            "filename": safe_filename,
+            "mimeType": clean_mimetype,
+            "fileSize": len(content),
+            "caption": str(caption or ""),
+        },
+        ensure_ascii=False,
+    )
+
+    inserted_message_id: Optional[int] = None
+    if uses_meta_cloud:
+        try:
+            inserted = db.execute(
+                text(
+                    """
+                    INSERT INTO messages
+                       (client_id, company_id, contact_phone, message_type, content,
+                        sender_phone, sender_name, from_me, delivery_status,
+                        conversation_id)
+                    VALUES
+                       (:client_id, :company_id, :phone, 'file', :content,
+                        'me', 'Você', true, 'sending', :conversation_id)
+                    RETURNING id
+                    """
+                ),
+                {
+                    "client_id": client_id,
+                    "company_id": company_id,
+                    "phone": phone,
+                    "content": stored_content,
+                    "conversation_id": (
+                        conversation_context.conversation_id
+                        if conversation_context
+                        else None
+                    ),
+                },
+            ).fetchone()
+            inserted_message_id = int(inserted.id) if inserted else None
+            _touch_outbound_conversation(db, conversation_context)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise HTTPException(
+                status_code=500,
+                detail="Erro interno ao registrar documento",
+            ) from None
+
+    try:
+        result = send_document(
+            company_id=company_id,
+            phone=phone,
+            document_bytes=content,
+            filename=safe_filename,
+            mimetype=clean_mimetype,
+            caption=caption,
+            db=db,
+            # Meta já possui a bolha transacional criada acima. No WAHA o
+            # provider persiste pelo ID retornado, com a conversa explícita.
+            persist_message=not uses_meta_cloud,
+            conversation_id=(
+                conversation_context.conversation_id if conversation_context else None
+            ),
+            before_provider_request=lambda: _require_meta_freeform_window(
+                db,
+                client_id=client_id,
+                company_id=company_id,
+                phone=phone,
+                conversation_context=conversation_context,
+            ),
+        )
+        provider_message_id = str(
+            result.get("id") or result.get("messageId") or ""
+        ).strip()
+        if uses_meta_cloud and not provider_message_id:
+            raise HTTPException(
+                status_code=502,
+                detail="A Meta não retornou o ID da mensagem",
+            )
+        if inserted_message_id is not None:
+            db.execute(
+                text(
+                    """
+                    UPDATE messages
+                       SET zapi_message_id = :provider_message_id,
+                           delivery_status = 'sent',
+                           delivery_ack = 1,
+                           delivery_status_updated_at = NOW()
+                     WHERE id = :message_id
+                       AND client_id = :client_id
+                       AND company_id = :company_id
+                    """
+                ),
+                {
+                    "provider_message_id": provider_message_id,
+                    "message_id": inserted_message_id,
+                    "client_id": client_id,
+                    "company_id": company_id,
+                },
+            )
+            db.commit()
+            update_message_delivery_status(
+                db=db,
+                company_id=company_id,
+                provider_message_id=provider_message_id,
+                status="sent",
+                ack=1,
+                ack_name="SERVER",
+                local_message_id=localMessageId,
+                publish=True,
+                provider="meta_cloud",
+                conversation_id=(
+                    conversation_context.conversation_id
+                    if conversation_context
+                    else None
+                ),
+            )
+        response_payload = {
+            "message": "Documento enviado com sucesso!",
+            "response": result,
+            "dbMessageId": inserted_message_id,
+            "messageId": provider_message_id,
+            "providerMessageId": provider_message_id,
+            "conversationId": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
+            "status": "sent",
+        }
+        if uses_meta_cloud:
+            response_payload["file"] = {
+                "url": private_media_url or "",
+                "filename": safe_filename,
+                "mimeType": clean_mimetype,
+                "fileSize": len(content),
+            }
+        return response_payload
+    except Exception:
+        if inserted_message_id is not None:
+            try:
+                mark_local_message_delivery_failed(
+                    db,
+                    company_id=company_id,
+                    message_db_id=inserted_message_id,
+                )
+            except Exception:
+                db.rollback()
+        raise
 
 def prepare_audio_for_whatsapp(audio_content: str) -> str:
     """
@@ -1244,12 +2065,32 @@ def send_video(
     Body: { phone, video, caption?, viewOnce?, delayMessage?, delayTyping?, asyncUpload? }
     """
     _require_whatsapp_scope(user, client_id, company_id, db)
+    conversation_context = _resolve_outbound_conversation_context(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_id=body.conversationId,
+    )
+    _require_meta_freeform_window(
+        db,
+        client_id=client_id,
+        company_id=company_id,
+        phone=body.phone,
+        conversation_context=conversation_context,
+    )
+    uses_meta_cloud = (
+        conversation_context.provider == "meta_cloud"
+        if conversation_context is not None
+        else _company_uses_meta_cloud(db, company_id)
+    )
 
     logger.info(f"Recebido requisição para enviar vídeo. client_id={client_id}, company_id={company_id}")
 
     # Importar o tracker de mensagens
     from backend.integrations.message_tracker import message_tracker
 
+    inserted_message_id = None
     try:
         logger.info(
             "[send-video] Dados recebidos: phone=%s, video_present=%s, video_length=%s",
@@ -1270,7 +2111,10 @@ def send_video(
 
         # Extrair bytes do vídeo (base64) ou manter URL
         video_bytes = None
+        video_path = None
         video_url = None
+        provider_video_url = None
+        private_media_url = None
 
         if body.video.startswith('data:'):
             # Base64: data:video/mp4;base64,AAAAIGZ0eXBpc29tAAAC...
@@ -1278,34 +2122,51 @@ def send_video(
             logger.info("[send-video] Detectado vídeo em base64")
             base64_data = body.video.split(',')[1]
             video_bytes = base64.b64decode(base64_data)
+            if uses_meta_cloud:
+                video_bytes = _validate_meta_outbound_media_size(video_bytes)
             logger.info(f"[send-video] Bytes decodificados: {len(video_bytes)} bytes")
 
-            # Para WAHA, salvar o vídeo como arquivo e gerar URL pública
-            try:
-                from backend.utils.media_storage import save_video_and_get_url
+            # WAHA continua usando o storage público legado. A conexão oficial
+            # guarda uma cópia privada mais abaixo e nunca persiste o data URI.
+            if not uses_meta_cloud:
+                try:
+                    from backend.utils.media_storage import save_video_and_get_url
 
-                logger.info(f"[send-video] Salvando vídeo para empresa {company_id}")
-                file_path, video_url = save_video_and_get_url(
-                    video_bytes=video_bytes,
-                    company_id=company_id
-                )
-                logger.info(f"[send-video] Vídeo salvo: {file_path}")
-                logger.info(f"[send-video] URL pública: {video_url}")
-                video_path = file_path  # Caminho local para WAHA
+                    logger.info(f"[send-video] Salvando vídeo para empresa {company_id}")
+                    file_path, video_url = save_video_and_get_url(
+                        video_bytes=video_bytes,
+                        company_id=company_id
+                    )
+                    logger.info(f"[send-video] Vídeo salvo: {file_path}")
+                    logger.info(f"[send-video] URL pública: {video_url}")
+                    video_path = file_path  # Caminho local para WAHA
 
-            except Exception as e:
-                logger.error(f"[send-video] Erro ao salvar vídeo: {e}")
-                raise HTTPException(status_code=500, detail=f"Erro ao salvar vídeo: {str(e)}")
+                except Exception as e:
+                    logger.error(f"[send-video] Erro ao salvar vídeo: {e}")
+                    raise HTTPException(status_code=500, detail=f"Erro ao salvar vídeo: {str(e)}")
 
-        elif body.video.startswith('http'):
-            # URL: WAHA usa URLs diretamente
-            logger.info("[send-video] Detectado vídeo em URL")
-            video_url = body.video
-            video_path = None  # WAHA vai usar a URL diretamente
+        elif body.video.lower().startswith(("http://", "https://")):
+            if uses_meta_cloud:
+                _reject_meta_external_media_url(body.video)
+            from backend.integrations.whatsapp_provider import validate_waha_video_url
+
+            # WAHA busca a URL pela própria rede. Só encaminhamos origens de
+            # mídia configuradas e caminhos vinculados a esta empresa.
+            provider_video_url = validate_waha_video_url(body.video, company_id)
+            video_url = provider_video_url
+            logger.info("[send-video] Detectado vídeo em URL autorizada")
         else:
              # Caminho local relativo (ex: client_1/company_1/video/file.mp4)
             from backend.integrations.whatsapp_provider import MEDIA_BASE_PATH
-            potential_path = os.path.join(MEDIA_BASE_PATH, body.video)
+            potential_path = (
+                _resolve_meta_outbound_local_path(
+                    body.video,
+                    client_id=client_id,
+                    company_id=company_id,
+                )
+                if uses_meta_cloud
+                else os.path.join(MEDIA_BASE_PATH, body.video)
+            )
             if os.path.exists(potential_path):
                  video_path = potential_path
                  logger.info(f"[send-video] Caminho local detectado: {video_path}")
@@ -1313,8 +2174,72 @@ def send_video(
                  logger.warning(f"[send-video] Formato de vídeo não reconhecido ou arquivo não encontrado: {body.video[:50]}...")
                  raise HTTPException(status_code=400, detail="Formato de vídeo inválido ou arquivo não encontrado")
 
-        # Enviar via WAHA
-        logger.info("[send-video] Enviando via WAHA")
+        if uses_meta_cloud:
+            from backend.integrations.whatsapp_provider import (
+                _read_media_bytes,
+            )
+
+            video_bytes = _read_media_bytes(
+                video_bytes,
+                video_path,
+                "Video",
+                db=db,
+                company_id=company_id,
+            )
+            from backend.integrations.whatsapp_provider import _normalize_meta_video
+
+            video_bytes = _normalize_meta_video(video_bytes)
+            video_mimetype = "video/mp4"
+            private_media_url = _store_private_meta_outbound_media(
+                company_id,
+                "video.mp4",
+                video_bytes,
+                video_mimetype,
+            )
+            # O provider recebe os bytes já validados e não precisa reabrir o
+            # caminho local nem criar uma segunda cópia persistida.
+            video_path = None
+
+            try:
+                inserted = db.execute(
+                    text(
+                        """
+                        INSERT INTO messages
+                           (client_id, company_id, contact_phone, message_type,
+                            content, sender_phone, sender_name, from_me,
+                            delivery_status, conversation_id)
+                        VALUES
+                           (:client_id, :company_id, :phone, 'video', :content,
+                            'me', 'Você', true, 'sending', :conversation_id)
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "client_id": client_id,
+                        "company_id": company_id,
+                        "phone": body.phone,
+                        "content": private_media_url,
+                        "conversation_id": (
+                            conversation_context.conversation_id
+                            if conversation_context
+                            else None
+                        ),
+                    },
+                ).fetchone()
+                inserted_message_id = int(inserted.id) if inserted else None
+                _touch_outbound_conversation(db, conversation_context)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise HTTPException(
+                    status_code=500,
+                    detail="Erro interno ao registrar vídeo",
+                ) from None
+
+        logger.info(
+            "[send-video] Enviando via %s",
+            "Meta Cloud" if uses_meta_cloud else "WAHA",
+        )
         from backend.integrations.whatsapp_provider import send_video
         result = send_video(
             company_id=company_id,
@@ -1322,9 +2247,85 @@ def send_video(
             video_bytes=video_bytes,
             video_path=video_path,  # Caminho local para WAHA ou URL para outros
             db=db,
-            caption=body.caption
+            caption=body.caption,
+            persist_message=False,
+            conversation_id=(
+                conversation_context.conversation_id if conversation_context else None
+            ),
+            video_url=provider_video_url,
+            before_provider_request=lambda: _require_meta_freeform_window(
+                db,
+                client_id=client_id,
+                company_id=company_id,
+                phone=body.phone,
+                conversation_context=conversation_context,
+            ),
         )
         logger.info(f"Resposta do envio de vídeo: {result}")
+
+        if uses_meta_cloud:
+            provider_message_id = str(
+                result.get("id") or result.get("messageId") or ""
+            ).strip()
+            if not provider_message_id:
+                raise HTTPException(
+                    status_code=502,
+                    detail="A Meta não retornou o ID da mensagem",
+                )
+            db.execute(
+                text(
+                    """
+                    UPDATE messages
+                       SET zapi_message_id = :provider_message_id,
+                           delivery_status = 'sent',
+                           delivery_ack = 1,
+                           delivery_status_updated_at = NOW()
+                     WHERE id = :message_id
+                       AND client_id = :client_id
+                       AND company_id = :company_id
+                    """
+                ),
+                {
+                    "provider_message_id": provider_message_id,
+                    "message_id": inserted_message_id,
+                    "client_id": client_id,
+                    "company_id": company_id,
+                },
+            )
+            db.commit()
+            update_message_delivery_status(
+                db=db,
+                company_id=company_id,
+                provider_message_id=provider_message_id,
+                status="sent",
+                ack=1,
+                ack_name="SERVER",
+                local_message_id=body.localMessageId,
+                publish=True,
+                provider="meta_cloud",
+                conversation_id=(
+                    conversation_context.conversation_id
+                    if conversation_context
+                    else None
+                ),
+            )
+            return {
+                "message": "Vídeo enviado com sucesso!",
+                "response": result,
+                "dbMessageId": inserted_message_id,
+                "messageId": provider_message_id,
+                "providerMessageId": provider_message_id,
+                "conversationId": (
+                    conversation_context.conversation_id
+                    if conversation_context
+                    else None
+                ),
+                "status": "sent",
+                "video": {
+                    "url": private_media_url,
+                    "mimeType": video_mimetype,
+                },
+            }
 
         # NOTA: Não salvamos a mensagem aqui - o webhook WAHA salvará
         # quando receber a confirmação de envio, evitando duplicação
@@ -1332,19 +2333,40 @@ def send_video(
         logger.info("Requisição de envio de vídeo concluída com sucesso.")
         return {
             "message": "Vídeo enviado com sucesso!",
-            "response": result
+            "response": result,
+            "conversationId": (
+                conversation_context.conversation_id if conversation_context else None
+            ),
         }
 
     except HTTPException as e:
+        if uses_meta_cloud and inserted_message_id is not None:
+            try:
+                mark_local_message_delivery_failed(
+                    db,
+                    company_id=company_id,
+                    message_db_id=inserted_message_id,
+                )
+            except Exception:
+                db.rollback()
         logger.exception(f"Erro ao enviar vídeo: {str(e)}")
         raise
 
     except Exception as e:
         logger.exception(f"Erro inesperado ao enviar vídeo: {str(e)}")
         try:
-            db.rollback()
+            if uses_meta_cloud and inserted_message_id is not None:
+                mark_local_message_delivery_failed(
+                    db,
+                    company_id=company_id,
+                    message_db_id=inserted_message_id,
+                )
+            else:
+                db.rollback()
         except:
-            pass
+            db.rollback()
+        if isinstance(e, CompanyOperationalLockBusyError):
+            raise
         raise HTTPException(status_code=500, detail="Erro interno ao enviar vídeo.") from e
 
 @router.post("/")
@@ -2180,6 +3202,14 @@ def get_contacts(
         funnel_stage = "contato"  # Estágio padrão para contatos simples
         funnel_status = {}
 
+        # DEBUG TEMPORARIO
+        if str(r.get("phone")).endswith("999887766"):
+            logger.info(f"[DEBUG TAG] Phone: {r.get('phone')}")
+            logger.info(f"[DEBUG TAG] customer_id: {r.get('customer_id')}")
+            logger.info(f"[DEBUG TAG] current_stage_id: {r.get('current_stage_id')}")
+            logger.info(f"[DEBUG TAG] lead_id: {r.get('lead_id')}")
+            logger.info(f"[DEBUG TAG] types: customer={type(r.get('customer_id'))}")
+
         # LÓGICA HIERÁRQUICA:
         # 0. Se tem current_stage_id (Pipeline Customizado) -> usa o ID do estágio
         # 1. Se é cliente → "cliente"
@@ -2343,7 +3373,12 @@ def restart_instance(user=Depends(get_current_user), db: Session = Depends(get_d
 
 
 @router.get("/whatsapp/disconnect")
-def disconnect_whatsapp(user=Depends(get_current_user), db: Session = Depends(get_db)):
+def disconnect_whatsapp(
+    provider: Optional[str] = Query(default=None),
+    external_account_id: Optional[str] = Query(default=None),
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     Desconecta WhatsApp via WAHA.
     """
@@ -2352,11 +3387,27 @@ def disconnect_whatsapp(user=Depends(get_current_user), db: Session = Depends(ge
 
     logger.info(f"Desconectando WhatsApp para empresa {user.company_id}")
 
-    # Detectar provider usando WhatsAppConfig
+    if provider is not None and str(provider).strip().lower() not in {
+        "waha",
+        "qr",
+        "whatsapp_qr",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="Este endpoint desconecta somente a conexão WAHA por QR Code.",
+        )
+
+    # A seleção explícita evita que a prioridade Meta-first das chamadas
+    # legadas redirecione esta ação administrativa para a API Oficial.
     from backend.integrations.whatsapp_provider import WhatsAppConfig
     from backend.integrations.waha_sdk import get_client as get_waha_client, WAHAException
 
-    config = WhatsAppConfig.from_company(user.company_id, db)
+    config = WhatsAppConfig.from_company(
+        user.company_id,
+        db,
+        provider="waha",
+        external_account_id=external_account_id,
+    )
 
     if not config:
         raise HTTPException(status_code=400, detail="Configuração WhatsApp não encontrada.")
@@ -2396,7 +3447,12 @@ def disconnect_whatsapp(user=Depends(get_current_user), db: Session = Depends(ge
 # ====================================
 
 @router.post("/whatsapp/reset")
-def reset_whatsapp_config(user=Depends(get_current_user), db: Session = Depends(get_db)):
+def reset_whatsapp_config(
+    provider: Optional[str] = Query(default=None),
+    external_account_id: Optional[str] = Query(default=None),
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     Reset completo de configuração WhatsApp WAHA.
     """
@@ -2404,14 +3460,36 @@ def reset_whatsapp_config(user=Depends(get_current_user), db: Session = Depends(
     if not user.company_id:
         raise HTTPException(status_code=400, detail="Usuário sem empresa associada.")
 
-    # Detectar provider usando WhatsAppConfig
+    if provider is not None and str(provider).strip().lower() not in {
+        "waha",
+        "qr",
+        "whatsapp_qr",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="Este endpoint remove somente a conexão WAHA por QR Code.",
+        )
+
+    # Resolver WAHA explicitamente: a API Oficial pode coexistir e não deve ser
+    # escolhida nem alterada por este reset.
     from backend.integrations.whatsapp_provider import WhatsAppConfig
     from backend.integrations.waha_sdk import get_client as get_waha_client, WAHAException
 
-    # Hold the company operational-access fence across the remote deletion and
-    # the local credential cleanup.
+    # Hold the same company fence used by refund offboarding across the remote
+    # deletion and the local credential cleanup.
     _lock_operational_whatsapp_company(db, int(user.company_id))
-    config = WhatsAppConfig.from_company(user.company_id, db)
+    config = WhatsAppConfig.from_company(
+        user.company_id,
+        db,
+        provider="waha",
+        external_account_id=external_account_id,
+    )
+    if external_account_id is not None and config is None:
+        db.rollback()
+        raise HTTPException(
+            status_code=404,
+            detail="A conexão WAHA informada não pertence mais a esta empresa.",
+        )
 
     # Tentar desconectar antes de resetar (opcional - se existir configuração)
     if config:
@@ -2712,6 +3790,14 @@ def configure_waha_webhooks_completely(client, session_name: str) -> bool:
             backend_url = os.getenv('BACKEND_URL', 'http://localhost:8002').rstrip("/")
             webhook_url = f"{backend_url}/webhook/waha/callback"
 
+        try:
+            custom_headers = waha_webhook_custom_headers()
+        except WahaWebhookSecurityConfigurationError:
+            logger.error(
+                "[WAHA Webhooks] Segredo do callback ausente; configuração recusada"
+            )
+            return False
+
         # Construir payload de atualização de webhooks
         webhook_config = {
             "config": {
@@ -2719,6 +3805,7 @@ def configure_waha_webhooks_completely(client, session_name: str) -> bool:
                     {
                         "url": webhook_url,
                         "events": events,
+                        "customHeaders": custom_headers,
                         # Configuração de retries para robustez
                         "retries": {
                             "policy": "constant",
@@ -2744,7 +3831,11 @@ def configure_waha_webhooks_completely(client, session_name: str) -> bool:
         return True
 
     except Exception as e:
-        logger.error(f"[WAHA Webhooks] ❌ Erro ao configurar webhooks para '{session_name}': {e}")
+        logger.error(
+            "[WAHA Webhooks] Erro ao configurar sessão=%s error_type=%s",
+            session_name,
+            type(e).__name__,
+        )
         return False
 
 
@@ -2759,6 +3850,24 @@ def get_whatsapp_config(user=Depends(get_current_user), db: Session = Depends(ge
         raise HTTPException(status_code=400, detail="Usuário sem empresa associada.")
 
     try:
+        from backend.services.meta_whatsapp_connection_service import (
+            expire_company_whatsapp_cloud_integration_if_needed,
+            get_active_company_whatsapp_cloud_integration,
+        )
+
+        if expire_company_whatsapp_cloud_integration_if_needed(
+            db,
+            int(user.company_id),
+        ):
+            # GET /config is also a reconciliation boundary. Persist the safe
+            # provider fallback before exposing it to the frontend.
+            db.commit()
+
+        cloud_integration = get_active_company_whatsapp_cloud_integration(
+            db,
+            int(user.company_id),
+        )
+
         company_data = db.execute(
             text("""
                 SELECT
@@ -2773,25 +3882,57 @@ def get_whatsapp_config(user=Depends(get_current_user), db: Session = Depends(ge
         if not company_data:
             raise HTTPException(status_code=404, detail="Empresa não encontrada.")
 
-        if company_data.waha_enabled and company_data.waha_session_name:
-            logger.info(f"[WhatsApp Config] Provider WAHA detectado para empresa {user.company_id}")
-            return {
-                "provider": "waha",
-                "config": {
-                    "session_name": company_data.waha_session_name,
-                    "enabled": True
-                }
+        meta_config = (
+            {
+                "enabled": True,
+                "phone_number_id": cloud_integration.phone_number_id,
+                "waba_id": cloud_integration.waba_id,
+                "display_phone_number": cloud_integration.display_phone_number,
+                "verified_name": cloud_integration.verified_name,
             }
-
-        logger.info(f"[WhatsApp Config] Nenhuma sessão WAHA configurada para empresa {user.company_id}")
+            if cloud_integration is not None
+            else None
+        )
+        waha_config = (
+            {
+                "session_name": company_data.waha_session_name,
+                "enabled": True,
+            }
+            if company_data.waha_enabled and company_data.waha_session_name
+            else None
+        )
+        primary_provider = (
+            "meta_cloud" if meta_config is not None else "waha" if waha_config is not None else None
+        )
+        primary_config = meta_config if primary_provider == "meta_cloud" else waha_config
+        logger.info(
+            "[WhatsApp Config] Conexões detectadas empresa=%s meta=%s waha=%s",
+            user.company_id,
+            bool(meta_config),
+            bool(waha_config),
+        )
         return {
-            "provider": None,
-            "config": None
+            # Campos legados continuam representando a conexão primária para
+            # consumidores antigos; o chat novo usa explicitamente providers.
+            "provider": primary_provider,
+            "config": primary_config,
+            "providers": {
+                "meta_cloud": meta_config,
+                "waha": waha_config,
+            },
         }
 
-    except Exception as e:
-        logger.error(f"[WhatsApp Config] Erro ao buscar configuração: {e}")
-        raise HTTPException(status_code=500, detail=f"Erro ao buscar configuração do WhatsApp: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "[WhatsApp Config] Erro ao buscar configuração: %s",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Erro ao buscar configuração do WhatsApp",
+        ) from None
 
 
 @router.get("/whatsapp/status")
@@ -2989,7 +4130,12 @@ def get_whatsapp_device(user=Depends(get_current_user), db: Session = Depends(ge
 
 
 @router.get("/whatsapp/qrcode")
-def get_whatsapp_qrcode(user=Depends(get_current_user), db: Session = Depends(get_db)):
+def get_whatsapp_qrcode(
+    provider: Optional[str] = Query(default=None),
+    external_account_id: Optional[str] = Query(default=None),
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """
     Obtém QR Code do WhatsApp detectando automaticamente o provider configurado
 
@@ -3001,10 +4147,26 @@ def get_whatsapp_qrcode(user=Depends(get_current_user), db: Session = Depends(ge
     if not user.company_id:
         raise HTTPException(status_code=400, detail="Usuário sem empresa associada.")
 
-    # Detectar provider usando WhatsAppConfig
+    if provider is not None and str(provider).strip().lower() not in {
+        "waha",
+        "qr",
+        "whatsapp_qr",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail="QR Code está disponível somente para a conexão WAHA.",
+        )
+
+    # QR Code é sempre WAHA. A seleção explícita mantém a rota correta quando
+    # a mesma empresa também possui uma conexão Meta Cloud ativa.
     from backend.integrations.whatsapp_provider import WhatsAppConfig
 
-    config = WhatsAppConfig.from_company(user.company_id, db)
+    config = WhatsAppConfig.from_company(
+        user.company_id,
+        db,
+        provider="waha",
+        external_account_id=external_account_id,
+    )
 
     if not config:
         raise HTTPException(status_code=400, detail="Configuração WhatsApp não encontrada.")
@@ -3092,6 +4254,8 @@ def get_whatsapp_qrcode(user=Depends(get_current_user), db: Session = Depends(ge
                     )
                 raise HTTPException(status_code=500, detail=f"Erro ao obter QR Code WAHA: {str(e)}")
 
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"[WhatsApp QRCode] Erro ao obter QR Code WAHA: {type(e).__name__}: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=f"Erro interno ao obter QR Code WAHA: {str(e)}")
@@ -3453,7 +4617,7 @@ def mark_contact_as_read(
 
     Chamado pelo front quando o operador seleciona/abre a conversa.
     Exemplo de chamada:
-      PUT /webhook/contacts/5500000000002/read?client_id=6&company_id=1
+      PUT /webhook/contacts/14155550105/read?client_id=6&company_id=1
     """
     try:
         _require_whatsapp_scope(user, client_id, company_id, db)

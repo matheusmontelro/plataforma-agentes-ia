@@ -19,6 +19,8 @@ depends_on: Union[str, Sequence[str], None] = None
 
 CHANNEL_ACCOUNTS_TABLE = 'whatsapp_channel_accounts'
 CONVERSATIONS_TABLE = 'whatsapp_conversations'
+MEMORY_TABLE = 'agent_workforce_conversation_memory'
+ITEMS_TABLE = 'agent_workforce_conversation_items'
 
 
 def upgrade() -> None:
@@ -1769,6 +1771,112 @@ def upgrade() -> None:
 
 
     # ==========================================================
+    # Memória durável de conversa do Agent Workforce
+    # ==========================================================
+    op.create_table(
+            MEMORY_TABLE,
+            sa.Column(
+                "id",
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
+                autoincrement=True,
+                nullable=False,
+            ),
+            sa.Column("session_key", sa.String(length=96), nullable=False),
+            sa.Column("company_id", sa.BigInteger(), nullable=False),
+            sa.Column("workforce_id", sa.Integer(), nullable=False),
+            sa.Column(
+                "channel",
+                sa.String(length=30),
+                server_default="whatsapp",
+                nullable=False,
+            ),
+            sa.Column("contact_phone", sa.String(length=64), nullable=False),
+            sa.Column("summary_text", sa.Text(), nullable=True),
+            sa.Column("business_state", sa.JSON(), server_default="{}", nullable=False),
+            sa.Column("bootstrap_key", sa.String(length=128), nullable=True),
+            sa.Column("bootstrap_completed_at", sa.TIMESTAMP(timezone=True), nullable=True),
+            sa.Column("compacted_at", sa.TIMESTAMP(timezone=True), nullable=True),
+            sa.Column(
+                "created_at",
+                sa.TIMESTAMP(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.Column(
+                "updated_at",
+                sa.TIMESTAMP(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.ForeignKeyConstraint(
+                ["company_id"],
+                ["companies.id"],
+                ondelete="CASCADE",
+            ),
+            sa.ForeignKeyConstraint(
+                ["workforce_id"],
+                ["agent_workforces.id"],
+                ondelete="CASCADE",
+            ),
+            sa.PrimaryKeyConstraint("id"),
+            sa.UniqueConstraint(
+                "session_key",
+                name="uq_aw_conversation_memory_session_key",
+            ),
+            sa.UniqueConstraint(
+                "company_id",
+                "workforce_id",
+                "channel",
+                "contact_phone",
+                name="uq_aw_conversation_memory_identity",
+            ),
+        )
+    op.create_index(
+            "idx_aw_conversation_memory_lookup",
+            MEMORY_TABLE,
+            ["company_id", "workforce_id", "channel", "contact_phone"],
+        )
+    op.create_index(
+            "idx_aw_conversation_memory_updated",
+            MEMORY_TABLE,
+            ["updated_at"],
+        )
+    op.create_table(
+            ITEMS_TABLE,
+            sa.Column(
+                "id",
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
+                autoincrement=True,
+                nullable=False,
+            ),
+            sa.Column("memory_id", sa.BigInteger(), nullable=False),
+            sa.Column("item_data", sa.JSON(), nullable=False),
+            sa.Column(
+                "source",
+                sa.String(length=30),
+                server_default="sdk",
+                nullable=False,
+            ),
+            sa.Column(
+                "created_at",
+                sa.TIMESTAMP(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.ForeignKeyConstraint(
+                ["memory_id"],
+                [f"{MEMORY_TABLE}.id"],
+                ondelete="CASCADE",
+            ),
+            sa.PrimaryKeyConstraint("id"),
+        )
+    op.create_index(
+            "idx_aw_conversation_items_memory",
+            ITEMS_TABLE,
+            ["memory_id", "id"],
+        )
+
+    # ==========================================================
     # WhatsApp Cloud API (Meta) e inbox conversacional
     # ==========================================================
     # A edição pública instala o banco vazio, então os backfills
@@ -2080,6 +2188,11 @@ def upgrade() -> None:
     )
 
 def downgrade() -> None:
+    op.drop_index('idx_aw_conversation_items_memory', table_name=ITEMS_TABLE)
+    op.drop_table(ITEMS_TABLE)
+    op.drop_index('idx_aw_conversation_memory_updated', table_name=MEMORY_TABLE)
+    op.drop_index('idx_aw_conversation_memory_lookup', table_name=MEMORY_TABLE)
+    op.drop_table(MEMORY_TABLE)
     # Reverter o schema da Cloud API e do inbox conversacional.
     op.drop_table('meta_whatsapp_customer_windows')
     op.drop_index('idx_messages_conversation_timestamp_id', table_name='messages')

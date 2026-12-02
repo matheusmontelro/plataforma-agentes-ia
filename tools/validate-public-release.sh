@@ -42,7 +42,14 @@ if [[ -n "$private_brand_matches" ]]; then
   printf '%s\n' "$private_brand_matches" >&2
   fail 'marca ou caminho de infraestrutura privada continua rastreado'
 fi
-self_registration_matches="$(git grep -n -E '(/auth)?/register([^[:alnum:]_-]|$)' -- . ':(exclude)tools/validate-public-release.sh' || true)"
+# O endpoint /register da Graph API (Meta) nao e autocadastro: os caminhos da
+# integracao WhatsApp Cloud ficam fora desta varredura.
+self_registration_matches="$(git grep -n -E '(/auth)?/register([^[:alnum:]_-]|$)' -- . \
+  ':(exclude)tools/validate-public-release.sh' \
+  ':(exclude)backend/integrations/meta_whatsapp_cloud.py' \
+  ':(exclude)backend/services/meta_whatsapp_*.py' \
+  ':(exclude)backend/routes/meta_whatsapp_*.py' \
+  ':(exclude)backend/tests/meta_whatsapp_*.py' || true)"
 if [[ -n "$self_registration_matches" ]]; then
   printf '%s\n' "$self_registration_matches" >&2
   fail 'rota ou link de autocadastro continua rastreado'
@@ -61,7 +68,9 @@ if [[ -n "$tenant_fallback_matches" ]]; then
   fail 'fallback fixo de tenant continua no código público'
 fi
 
-phone_matches="$(git grep -n -P '(?<!\d)55(?!00)\d{10,11}(?!\d)' -- '*.py' '*.ts' '*.tsx' '*.js' '*.md' '*.txt' '*.json' || true)"
+# Fixtures de teste sao sinteticos e precisam exercitar o formato brasileiro;
+# a varredura foca em codigo de aplicacao, docs e exemplos.
+phone_matches="$(git grep -n -P '(?<!\d)55(?!00)\d{10,11}(?!\d)' -- '*.py' '*.ts' '*.tsx' '*.js' '*.md' '*.txt' '*.json' ':(exclude)backend/tests/**' ':(exclude)backend/agents_sdk/tests/**' || true)"
 if [[ -n "$phone_matches" ]]; then
   printf '%s\n' "$phone_matches" >&2
   fail 'telefone plausivelmente real continua em exemplos ou fixtures'

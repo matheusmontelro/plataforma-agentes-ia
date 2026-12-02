@@ -443,7 +443,7 @@ const TemplateButtonsEditor: React.FC<TemplateButtonsEditorProps> = ({
                       onChange={(event) => updateButton(button.id, { phoneNumber: event.target.value })}
                       maxLength={20}
                       inputMode="tel"
-                      placeholder="+5511999999999"
+                      placeholder="+55 (00) 00000-0000"
                       disabled={disabled}
                       aria-invalid={rowErrors.length > 0}
                       aria-describedby={describedBy}

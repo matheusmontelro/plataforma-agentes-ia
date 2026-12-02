@@ -10,18 +10,20 @@ import uuid
 import json
 import os
 import re
+import hashlib
 import base64
 import requests
-import time
-from celery.exceptions import Retry
-from datetime import datetime, timedelta
+from contextlib import nullcontext
+from celery.exceptions import Retry, SoftTimeLimitExceeded
+from datetime import datetime, timedelta, timezone
 import datetime as dt
-from typing import Dict, Any, Optional
+from typing import Callable, Dict, Any, Optional, Tuple
 from urllib.parse import urlparse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from backend.db import SessionLocal
 from backend.worker.celery_app import app
+from backend.runtime_settings import MEDIA_BASE_PATH
 from backend.prompt.memory.memory_manager import append_message_to_chat_file
 from backend.prompt.media.audio_processing import transcribe_audio, transcribe_video
 from backend.integrations.broadcast_redis import publish_to_redis
@@ -37,11 +39,33 @@ from backend.services.message_metadata import (
     update_message_delivery_status,
     update_message_reactions,
 )
-from backend.runtime_settings import MEDIA_BASE_PATH
+from backend.services.conversation_memory_barrier import (
+    conversation_delivery_transaction_lock,
+)
+from backend.services.agent_workforce_retry_contract import (
+    AGENT_WORKFORCE_FLOW_QUEUE,
+    WAHA_INBOUND_SOFT_TIME_LIMIT_SECONDS,
+    WAHA_INBOUND_TIME_LIMIT_SECONDS,
+)
+from backend.services.meta_whatsapp_media_storage import (
+    get_meta_whatsapp_media_root,
+)
+from backend.services.whatsapp_phone_identity import (
+    existing_mobile_contact_phone,
+    resolve_inbound_phone_identity,
+)
+from backend.services.whatsapp_conversation_service import (
+    WhatsAppConversationContext,
+    normalize_provider,
+    require_conversation,
+    resolve_inbound_conversation,
+)
 logger = logging.getLogger(__name__)
 
 # Cache Redis removido - agora usando BD como única fonte de verdade
 WAHA_OPERATIONAL_LOCK_RETRY_SECONDS = 5
+WAHA_ACK_RETRY_DELAYS_SECONDS = (1, 2, 4, 8, 16, 30)
+LEGACY_WHATSAPP_EXTERNAL_ACCOUNT_ID = "pre-channel-model"
 
 # Diretório base para mídias baixadas do WAHA
 MEDIA_ROOT_DIR = str(MEDIA_BASE_PATH)
@@ -50,12 +74,408 @@ WAHA_FILES_MARKER = "/api/files/"
 WAHA_MEDIA_ROUTE_PREFIX = "/api/waha/media/"
 
 
-def _company_openai_key_for_media(db: Session, company_id: int) -> str:
+def _meta_provider_timestamp(
+    value: Any,
+    provider: str,
+    *,
+    server_received_at: Any = None,
+) -> Optional[datetime]:
+    """Parseia e fixa o epoch Meta no instante de recebimento do servidor."""
+
+    if str(provider or "").strip().lower() != "meta_cloud":
+        return None
+    try:
+        raw_timestamp = float(str(value or "").strip())
+        if raw_timestamp > 10_000_000_000:
+            raw_timestamp /= 1000
+        if raw_timestamp <= 0:
+            return None
+        provider_timestamp = datetime.fromtimestamp(
+            raw_timestamp,
+            tz=timezone.utc,
+        )
+        received_at = server_received_at
+        if not isinstance(received_at, datetime):
+            candidate = str(received_at or "").strip().replace("Z", "+00:00")
+            try:
+                received_at = datetime.fromisoformat(candidate) if candidate else None
+            except ValueError:
+                received_at = None
+        if received_at is None:
+            received_at = datetime.now(timezone.utc)
+        elif received_at.tzinfo is None:
+            received_at = received_at.replace(tzinfo=timezone.utc)
+        else:
+            received_at = received_at.astimezone(timezone.utc)
+        return min(provider_timestamp, received_at)
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def _find_message_by_provider_id(
+    db: Session,
+    zapi_message_id: str,
+    *,
+    include_conversation: bool = False,
+    company_id: Optional[int] = None,
+    conversation_id: Optional[int] = None,
+    provider: Optional[str] = None,
+    external_account_id: Optional[str] = None,
+) -> Any:
+    if not include_conversation:
+        return db.execute(text("""
+            SELECT id, message_type, content, sender_name
+            FROM messages
+            WHERE zapi_message_id = :zapi_message_id
+            LIMIT 1
+        """), {"zapi_message_id": zapi_message_id}).fetchone()
+
+    if company_id is None:
+        raise ValueError("company_id e obrigatorio na consulta de mensagem por canal")
+
+    normalized_provider = str(provider or "").strip()
+    normalized_external_account_id = str(external_account_id or "").strip()
+    joins = ""
+    channel_filter = ""
+    params: Dict[str, Any] = {
+        "zapi_message_id": zapi_message_id,
+        "company_id": int(company_id),
+    }
+    if conversation_id is not None:
+        channel_filter = "AND m.conversation_id = :conversation_id"
+        params["conversation_id"] = int(conversation_id)
+    elif normalized_provider and normalized_external_account_id:
+        joins = """
+            LEFT JOIN whatsapp_conversations wc
+              ON wc.id = m.conversation_id
+            LEFT JOIN whatsapp_channel_accounts wca
+              ON wca.id = wc.channel_account_id
+        """
+        # NULL is retained only as the migration-era legacy fallback. Rows that
+        # already carry channel identity must match this exact provider account.
+        channel_filter = """
+            AND (
+                m.conversation_id IS NULL
+                OR (
+                    wca.provider = :provider
+                    AND wca.external_account_id = :external_account_id
+                )
+            )
+        """
+        params["provider"] = normalized_provider
+        params["external_account_id"] = normalized_external_account_id
+
+    return db.execute(text(f"""
+        SELECT m.id, m.message_type, m.content, m.sender_name, m.conversation_id
+        FROM messages AS m
+        {joins}
+        WHERE m.zapi_message_id = :zapi_message_id
+          AND m.company_id = :company_id
+          {channel_filter}
+        ORDER BY CASE WHEN m.conversation_id IS NULL THEN 1 ELSE 0 END, m.id DESC
+        LIMIT 1
+    """), params).fetchone()
+
+
+def _persist_message_once_under_delivery_lock(
+    db: Session,
+    *,
+    company_id: int,
+    phone: str,
+    from_me: bool,
+    zapi_message_id: str,
+    persist_new: Callable[[], None],
+    channel: str = "whatsapp",
+    provider: Optional[str] = None,
+    external_account_id: Optional[str] = None,
+    conversation_id: Optional[int] = None,
+) -> Tuple[Any, bool]:
+    """Reconsulta dentro do lock antes de persistir um evento do provider."""
+
+    delivery_lock = (
+        conversation_delivery_transaction_lock(
+            db,
+            company_id=int(company_id),
+            channel=str(channel or "whatsapp"),
+            contact_phone=str(phone or ""),
+        )
+        if not from_me
+        else nullcontext()
+    )
+    with delivery_lock:
+        existing = _find_message_by_provider_id(
+            db,
+            zapi_message_id,
+            include_conversation=str(channel or "whatsapp") != "whatsapp",
+            company_id=company_id,
+            conversation_id=conversation_id,
+            provider=provider,
+            external_account_id=external_account_id,
+        )
+        if existing:
+            return existing, False
+        persist_new()
+        return None, True
+
+
+def _upsert_inbound_contact(
+    db: Session,
+    *,
+    client_id: int,
+    company_id: int,
+    phone: str,
+    name: Optional[str],
+    sender_lid: Optional[str],
+    source_id: Optional[str] = None,
+    thumbnail_url: Optional[str] = None,
+    unread_increment: int = 1,
+) -> int:
+    """Cria ou atualiza o contato dentro da transacao da mensagem inbound."""
+
+    if unread_increment not in (0, 1):
+        raise ValueError("unread_increment deve ser 0 ou 1")
+    phone = resolve_inbound_phone_identity(
+        db,
+        client_id,
+        company_id,
+        phone,
+        sender_lid=sender_lid,
+    )
+    row = db.execute(text("""
+        INSERT INTO contacts
+            (
+                client_id, company_id, phone, name, sender_lid,
+                source_id, thumbnail_url, last_message_at, unread_count
+            )
+        VALUES
+            (
+                :client_id, :company_id, :phone, :name, :sender_lid,
+                :source_id, :thumbnail_url, CURRENT_TIMESTAMP,
+                :unread_increment
+            )
+        ON CONFLICT (client_id, company_id, phone) DO UPDATE
+        SET name = CASE
+                       WHEN contacts.name IS NULL
+                         OR TRIM(contacts.name) = ''
+                         OR contacts.name = contacts.phone
+                       THEN COALESCE(NULLIF(EXCLUDED.name, ''), contacts.name)
+                       ELSE contacts.name
+                   END,
+            sender_lid = COALESCE(
+                NULLIF(EXCLUDED.sender_lid, ''),
+                contacts.sender_lid
+            ),
+            source_id = COALESCE(
+                NULLIF(EXCLUDED.source_id, ''),
+                contacts.source_id
+            ),
+            thumbnail_url = COALESCE(
+                NULLIF(EXCLUDED.thumbnail_url, ''),
+                contacts.thumbnail_url
+            ),
+            last_message_at = CURRENT_TIMESTAMP,
+            unread_count = COALESCE(contacts.unread_count, 0)
+                + EXCLUDED.unread_count
+        RETURNING id
+    """), {
+        "client_id": int(client_id),
+        "company_id": int(company_id),
+        "phone": str(phone),
+        "name": str(name or "").strip() or str(phone),
+        "sender_lid": str(sender_lid or "").strip() or None,
+        "source_id": str(source_id or "").strip() or None,
+        "thumbnail_url": str(thumbnail_url or "").strip() or None,
+        "unread_increment": int(unread_increment),
+    }).fetchone()
+    if not row:
+        raise RuntimeError("Falha ao resolver o contato do inbound WhatsApp")
+    contact_id = getattr(row, "id", None)
+    if contact_id is None:
+        contact_id = row[0]
+    return int(contact_id)
+
+
+def _find_existing_contact_id(
+    db: Session,
+    *,
+    client_id: int,
+    company_id: int,
+    phone: str,
+) -> Optional[int]:
+    phone = existing_mobile_contact_phone(db, client_id, company_id, phone)
+    row = db.execute(text("""
+        SELECT id
+        FROM contacts
+        WHERE client_id = :client_id
+          AND company_id = :company_id
+          AND phone = :phone
+        LIMIT 1
+    """), {
+        "client_id": int(client_id),
+        "company_id": int(company_id),
+        "phone": str(phone),
+    }).fetchone()
+    if not row:
+        return None
+    contact_id = getattr(row, "id", None)
+    if contact_id is None:
+        contact_id = row[0]
+    return int(contact_id)
+
+
+def _inbound_provider_identity(
+    *,
+    provider: str,
+    session_name: Optional[str],
+    phone_number_id: Optional[str],
+) -> Tuple[str, str]:
+    """Return a proven provider identity or a non-operational legacy bucket."""
+
+    try:
+        normalized_provider = normalize_provider(provider)
+    except ValueError:
+        logger.warning(
+            "[WhatsApp Task] Provider inbound desconhecido; isolando como legado"
+        )
+        return "legacy", LEGACY_WHATSAPP_EXTERNAL_ACCOUNT_ID
+
+    if normalized_provider == "meta_cloud":
+        external_account_id = str(phone_number_id or "").strip()
+    elif normalized_provider == "waha":
+        external_account_id = str(session_name or "").strip()
+    else:
+        external_account_id = LEGACY_WHATSAPP_EXTERNAL_ACCOUNT_ID
+
+    if not external_account_id:
+        logger.warning(
+            "[WhatsApp Task] Conta externa ausente provider=%s; isolando como legado",
+            normalized_provider,
+        )
+        return "legacy", LEGACY_WHATSAPP_EXTERNAL_ACCOUNT_ID
+    return normalized_provider, external_account_id
+
+
+def _whatsapp_channel_key(
+    *,
+    provider: str,
+    external_account_id: str,
+    channel_account_id: Optional[int] = None,
+) -> str:
+    """Build the <=30-char account identity used by memory and debounce."""
+
+    normalized_provider = str(provider or "legacy").strip().lower()
+    prefix = {
+        "meta_cloud": "wa.meta",
+        "waha": "wa.waha",
+        "legacy": "wa.legacy",
+    }.get(normalized_provider, "wa.legacy")
+    if channel_account_id is not None and int(channel_account_id) > 0:
+        return f"{prefix}.a{int(channel_account_id)}"[:30]
+    digest = hashlib.sha256(
+        f"{normalized_provider}:{str(external_account_id or '').strip()}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:16]
+    return f"{prefix}.x{digest}"[:30]
+
+
+def _touch_whatsapp_conversation(
+    db: Session,
+    *,
+    conversation_id: Optional[int],
+    unread_increment: int,
+    message_timestamp: Optional[datetime],
+) -> None:
+    if conversation_id is None:
+        return
+    from backend.services.whatsapp_inbox_service import touch_inbox_for_new_message
+    touch_inbox_for_new_message(db, conversation_id=conversation_id,
+                               unread_increment=unread_increment, message_timestamp=message_timestamp)
+
+
+def _existing_message_conversation_context(
+    db: Session,
+    *,
+    existing_message: Any,
+    company_id: int,
+    client_id: int,
+) -> Optional[WhatsAppConversationContext]:
+    conversation_id = getattr(existing_message, "conversation_id", None)
+    if not conversation_id:
+        return None
+    try:
+        return require_conversation(
+            db,
+            conversation_id=int(conversation_id),
+            company_id=int(company_id),
+            client_id=int(client_id),
+        )
+    except ValueError:
+        logger.warning(
+            "[WhatsApp Task] Mensagem aponta para conversa fora do tenant "
+            "company_id=%s conversation_id=%s",
+            company_id,
+            conversation_id,
+        )
+        return None
+
+
+def _whatsapp_conversation_in_human_mode(
+    db: Session,
+    *,
+    company_id: int,
+    client_id: int,
+    phone: str,
+    conversation_id: Optional[int],
+) -> bool:
+    if conversation_id is not None:
+        row = db.execute(text("""
+            SELECT human_mode
+            FROM whatsapp_conversations
+            WHERE id = :conversation_id
+              AND company_id = :company_id
+              AND client_id = :client_id
+            LIMIT 1
+        """), {
+            "conversation_id": int(conversation_id),
+            "company_id": int(company_id),
+            "client_id": int(client_id),
+        }).fetchone()
+        if row is None:
+            # An explicit conversation that vanished or crossed tenant scope
+            # must never fall back to another provider's contact-level state.
+            return True
+        human_mode = getattr(row, "human_mode", None)
+        if human_mode is None:
+            human_mode = row[0]
+        return bool(human_mode)
+
+    row = db.execute(text("""
+        SELECT human_mode
+        FROM contacts
+        WHERE client_id = :client_id
+          AND company_id = :company_id
+          AND phone = :phone
+        LIMIT 1
+    """), {
+        "client_id": int(client_id),
+        "company_id": int(company_id),
+        "phone": str(phone),
+    }).fetchone()
+    if row is None:
+        return False
+    human_mode = getattr(row, "human_mode", None)
+    if human_mode is None:
+        human_mode = row[0]
+    return bool(human_mode)
+
+
+def _company_ai_key_for_media(db: Session, company_id: int) -> str:
     try:
         return get_company_openai_api_key(db, int(company_id))
     except AIProviderCredentialError:
         logger.info(
-            "[WAHA Task] Midia sem transcricao: chave OpenAI da empresa indisponivel company_id=%s",
+            "[WAHA Task] Midia sem transcricao: chave de IA da empresa indisponivel company_id=%s",
             company_id,
         )
         return ""
@@ -222,6 +642,128 @@ def _normalized_summary(normalized_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _build_agent_workforce_flow_message_data(
+    *,
+    phone: str,
+    sender_name: str,
+    user_text: str,
+    msg_type: str,
+    normalized_data: Dict[str, Any],
+    content: str,
+    operational_epoch: int,
+    conversation_id: Optional[int] = None,
+    channel_account_id: Optional[int] = None,
+    provider: Optional[str] = None,
+    external_account_id: Optional[str] = None,
+    channel: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the shared trigger payload for delayed and immediate flows."""
+
+    flow_message_data: Dict[str, Any] = {
+        "phone": phone,
+        "name": sender_name,
+        "body": user_text,
+        "type": msg_type if msg_type == "image" else "text",
+        "timestamp": normalized_data.get("momment", ""),
+        "messageId": normalized_data.get("messageId"),
+        "_operational_epoch": int(operational_epoch),
+    }
+    if conversation_id is not None:
+        flow_message_data["conversation_id"] = int(conversation_id)
+    if channel_account_id is not None:
+        flow_message_data["channel_account_id"] = int(channel_account_id)
+    if provider:
+        flow_message_data["provider"] = str(provider)
+    if external_account_id:
+        flow_message_data["external_account_id"] = str(external_account_id)
+    if channel:
+        flow_message_data["channel"] = str(channel)
+    if msg_type == "image" and content:
+        image_payload = {
+            "imageUrl": content,
+            "caption": normalized_data.get("image", {}).get("caption", ""),
+            "mimetype": normalized_data.get("image", {}).get("mimetype", ""),
+        }
+        flow_message_data.update(
+            {
+                "mediaUrl": content,
+                "caption": image_payload["caption"],
+                "mimetype": image_payload["mimetype"],
+                "image": image_payload,
+                "images": [image_payload],
+            }
+        )
+    return flow_message_data
+
+
+def _enqueue_inbound_whatsapp_flow(
+    *,
+    db: Session,
+    company_id: int,
+    operational_epoch: int,
+    phone: str,
+    user_text: str,
+    flow_message_data: Dict[str, Any],
+) -> Dict[str, str]:
+    """Schedule FlowBuilder on the flow queue. Never execute the Agents SDK here."""
+
+    from backend.services.flow_executor_waha import (
+        find_active_whatsapp_flow,
+        get_active_whatsapp_agent_workforce_context,
+    )
+
+    debounce_context = get_active_whatsapp_agent_workforce_context(db, company_id)
+    if debounce_context:
+        from backend.worker.agent_workforce_debounce import schedule_whatsapp_flow_execution
+
+        scheduled = schedule_whatsapp_flow_execution(
+            company_id=company_id,
+            operational_epoch=int(operational_epoch),
+            phone=phone,
+            message_text=user_text,
+            message_data=flow_message_data,
+            flow_id=int(debounce_context["flow_id"]),
+            workforce_id=int(debounce_context["workforce_id"]),
+            delay_seconds=int(debounce_context.get("response_delay_seconds") or 0),
+        )
+        if scheduled:
+            return {
+                "status": "scheduled",
+                "mode": "workforce",
+                "detail": "FlowBuilder agendado na fila de flows",
+            }
+        return {
+            "status": "failed",
+            "mode": "workforce",
+            "detail": "Falha ao agendar FlowBuilder na fila de flows",
+        }
+
+    flow = find_active_whatsapp_flow(db, company_id)
+    if not flow:
+        return {
+            "status": "missing",
+            "mode": "none",
+            "detail": "Sem fluxo WhatsApp ativo",
+        }
+
+    from backend.worker.tasks_flow import execute_flow_task
+
+    execute_flow_task.apply_async(
+        args=[
+            int(flow.id),
+            flow_message_data,
+            int(company_id),
+            "whatsapp",
+        ],
+        queue=AGENT_WORKFORCE_FLOW_QUEUE,
+    )
+    return {
+        "status": "scheduled",
+        "mode": "flow",
+        "detail": "FlowBuilder agendado na fila de flows",
+    }
+
+
 def _clean_waha_chat_id(value: Any) -> str:
     text_value = str(value or "").strip()
     return (
@@ -231,6 +773,152 @@ def _clean_waha_chat_id(value: Any) -> str:
         .replace("@g.us", "")
         .replace("@lid", "")
     )
+
+
+def _waha_alt_phone(value: Any) -> Optional[str]:
+    """Extract digits from WAHA SenderAlt/RecipientAlt values."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    local = raw.split("@", 1)[0]
+    local = local.split(":", 1)[0]
+    digits = "".join(ch for ch in local if ch.isdigit())
+    return digits or None
+
+
+def _resolve_waha_lid_phone(
+    waha_data: Dict[str, Any],
+    lid_value: Any,
+) -> Optional[str]:
+    """Resolve a WAHA @lid chat id to a real phone when possible."""
+    lid = str(lid_value or "").strip()
+    if not lid or "@lid" not in lid:
+        return None
+    try:
+        from backend.integrations.waha_sdk import get_client
+        from backend.config import WAHA_API_KEY, WAHA_BASE_URL
+
+        if not WAHA_API_KEY:
+            logger.warning(
+                "[WAHA Normalize] WAHA_API_KEY não configurada, não é possível resolver LID."
+            )
+            return None
+
+        session_name = waha_data.get("session", "default")
+        logger.info("[WAHA Normalize] Tentando resolver LID %s via API...", lid)
+        client = get_client(base_url=WAHA_BASE_URL, api_key=WAHA_API_KEY)
+        resolved_phone = client.get_phone_by_lid(session_name, lid)
+        if resolved_phone:
+            phone = "".join(ch for ch in str(resolved_phone) if ch.isdigit()) or str(
+                resolved_phone
+            )
+            logger.info(
+                "[WAHA Normalize] ✅ LID resolvido com sucesso: %s -> %s",
+                lid,
+                phone,
+            )
+            return phone
+        logger.warning("[WAHA Normalize] ⚠️ Falha ao resolver LID via API: %s", lid)
+        return None
+    except Exception as exc:
+        logger.error("[WAHA Normalize] Erro ao tentar resolver LID: %s", exc)
+        return None
+
+
+def _extract_waha_contact_phone(
+    waha_data: Dict[str, Any],
+    payload: Dict[str, Any],
+) -> tuple[Optional[str], str]:
+    """
+    Resolve the CRM contact phone and the chat id used to reply.
+
+    For fromMe app/API messages on LID chats, WAHA often puts the contact chat in
+    ``from`` (``...@lid``) and the session's own number in ``to``. Using ``to`` in
+    that case wrongly stores the message under the company WhatsApp line.
+    """
+    data = payload.get("_data")
+    data = data if isinstance(data, dict) else {}
+    info = data.get("Info")
+    info = info if isinstance(info, dict) else {}
+
+    sender_alt = info.get("SenderAlt") or ""
+    recipient_alt = info.get("RecipientAlt") or ""
+    from_field = str(payload.get("from") or "").strip()
+    to_field = str(payload.get("to") or "").strip()
+    from_me = bool(payload.get("fromMe", False))
+    author = payload.get("author")
+    remote = ""
+    data_id = data.get("id")
+    if isinstance(data_id, dict):
+        remote = str(data_id.get("remote") or "").strip()
+
+    reply_to_chat_id = from_field
+
+    if from_me:
+        recipient_phone = _waha_alt_phone(recipient_alt)
+        if recipient_phone:
+            logger.info(
+                "[WAHA Normalize] Mensagem enviada (fromMe), usando RecipientAlt: %s",
+                recipient_phone,
+            )
+            if "@lid" in from_field:
+                reply_to_chat_id = from_field
+            elif "@lid" in to_field:
+                reply_to_chat_id = to_field
+            elif to_field:
+                reply_to_chat_id = to_field
+            return recipient_phone, reply_to_chat_id
+
+        # LID in ``from`` identifies the chat contact for phone-sent messages.
+        if "@lid" in from_field:
+            reply_to_chat_id = from_field
+            phone = _resolve_waha_lid_phone(waha_data, from_field)
+            if phone:
+                logger.info(
+                    "[WAHA Normalize] Mensagem enviada (fromMe), contato via LID from: %s",
+                    phone,
+                )
+                return phone, reply_to_chat_id
+            logger.warning(
+                "[WAHA Normalize] fromMe com LID sem telefone resolvido: from=%s to=%s",
+                from_field,
+                to_field,
+            )
+            return None, reply_to_chat_id
+
+        if "@lid" in to_field:
+            reply_to_chat_id = to_field
+            phone = _resolve_waha_lid_phone(waha_data, to_field)
+            if phone:
+                logger.info(
+                    "[WAHA Normalize] Mensagem enviada (fromMe), contato via LID to: %s",
+                    phone,
+                )
+                return phone, reply_to_chat_id
+            return None, reply_to_chat_id
+
+        if to_field:
+            phone = _clean_waha_chat_id(to_field)
+            logger.info(
+                "[WAHA Normalize] Mensagem enviada (fromMe), usando destinatário: %s",
+                phone,
+            )
+            reply_to_chat_id = to_field if to_field else from_field
+            return phone or None, reply_to_chat_id
+
+    sender_phone = _waha_alt_phone(sender_alt)
+    if sender_phone and "@s.whatsapp.net" in str(sender_alt):
+        return sender_phone, reply_to_chat_id
+
+    if author:
+        return _clean_waha_chat_id(author) or None, reply_to_chat_id
+
+    if "@lid" in from_field:
+        if remote and "@lid" not in remote:
+            return _clean_waha_chat_id(remote) or None, reply_to_chat_id
+        return _resolve_waha_lid_phone(waha_data, from_field), reply_to_chat_id
+
+    return (_clean_waha_chat_id(from_field) or None), reply_to_chat_id
 
 
 def _waha_conversation_kind(payload: Dict[str, Any]) -> Optional[str]:
@@ -328,33 +1016,80 @@ def _update_waha_ack_delivery_status(
     delivery_status: str,
     ack_status: Any,
     ack_name: Any,
-    retry_attempts: int = 2,
-    retry_delay_seconds: float = 0.6,
 ) -> Optional[Dict[str, Any]]:
-    attempts = max(1, retry_attempts)
-    for attempt in range(attempts):
-        updated = update_message_delivery_status(
-            db=db,
-            company_id=company_id,
-            provider_message_id=message_id,
-            status=delivery_status,
-            ack=ack_status,
-            ack_name=ack_name,
-            publish=True,
+    return update_message_delivery_status(
+        db=db,
+        company_id=company_id,
+        provider_message_id=message_id,
+        status=delivery_status,
+        ack=ack_status,
+        ack_name=ack_name,
+        publish=True,
+    )
+
+
+def _retry_waha_ack_after_missing_local_message(
+    task: Any,
+    *,
+    db: Session,
+    task_data: Dict[str, Any],
+    audit_id: Optional[int],
+    message_id: str,
+) -> bool:
+    """Reagenda o ACK enquanto o envio ainda não vinculou o ID do provedor."""
+
+    try:
+        retry_index = max(0, int(task_data.get("waha_ack_retry_attempt", 0) or 0))
+    except (TypeError, ValueError):
+        retry_index = 0
+
+    if retry_index >= len(WAHA_ACK_RETRY_DELAYS_SECONDS):
+        return False
+
+    countdown = WAHA_ACK_RETRY_DELAYS_SECONDS[retry_index]
+    retry_number = retry_index + 1
+    if audit_id:
+        update_audit_status(
+            db,
+            audit_id,
+            "queued",
+            error=(
+                "ACK aguardando mensagem local "
+                f"({retry_number}/{len(WAHA_ACK_RETRY_DELAYS_SECONDS)})"
+            ),
         )
-        if updated:
-            return updated
+    logger.info(
+        "[WAHA Task] ACK reagendado enquanto aguarda mensagem local: "
+        "message_id=%s retry=%s/%s countdown=%ss",
+        message_id,
+        retry_number,
+        len(WAHA_ACK_RETRY_DELAYS_SECONDS),
+        countdown,
+    )
+    retry_task_data = dict(task_data)
+    retry_task_data["waha_ack_retry_attempt"] = retry_number
+    raise task.retry(
+        args=[retry_task_data],
+        countdown=countdown,
+    )
+def _finish_cancelled_whatsapp_audit(
+    db: Session,
+    audit_id: Optional[int],
+    *,
+    reason: str,
+) -> None:
+    """Terminaliza auditoria quando o fence impede uma nova execução."""
 
-        if attempt < attempts - 1:
-            logger.info(
-                "[WAHA Task] ACK sem mensagem local; retentando status update: message_id=%s attempt=%s/%s",
-                message_id,
-                attempt + 2,
-                attempts,
-            )
-            time.sleep(retry_delay_seconds)
-
-    return None
+    if not audit_id:
+        return
+    try:
+        update_audit_status(db, audit_id, "ignored", error=reason)
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "[WhatsApp Task] Falha ao terminalizar auditoria cancelada: audit_id=%s",
+            audit_id,
+        )
 
 
 def download_waha_media(waha_url: str, company_id: int, message_id: str) -> str:
@@ -529,7 +1264,7 @@ def normalize_waha_payload(waha_data: Dict[str, Any]) -> Dict[str, Any]:
       "session": "default",
       "payload": {
         "id": "...",
-        "from": "5500000000004@c.us",
+        "from": "14155550104@c.us",
         "fromMe": false,
         "body": "texto",
         "type": "chat",  # ou "image", "video", "audio", etc
@@ -542,7 +1277,7 @@ def normalize_waha_payload(waha_data: Dict[str, Any]) -> Dict[str, Any]:
     Internal Format (Z-API compatible):
     {
       "type": "ReceivedCallback",
-      "phone": "5500000000004",
+      "phone": "14155550104",
       "chatName": "Nome do Contato",
       "senderName": "Nome do Contato",
       "fromMe": false,
@@ -560,74 +1295,8 @@ def normalize_waha_payload(waha_data: Dict[str, Any]) -> Dict[str, Any]:
     payload = waha_data.get("payload", {})
     conversation_kind = _waha_conversation_kind(payload)
 
-    # Extrair telefone REAL e chat ID para resposta
-    # _data.Info.SenderAlt contém o telefone real: "5500000000004:96@s.whatsapp.net"
-    # from contém o chat para responder: "000000000000002@lid" (ID oculto)
-    # Extrair telefone REAL e chat ID para resposta
-    # _data.Info.SenderAlt contém o telefone real: "5500000000004:96@s.whatsapp.net"
-    # from contém o chat para responder: "000000000000002@lid" (ID oculto)
-    sender_alt = payload.get("_data", {}).get("Info", {}).get("SenderAlt", "")
-    from_field = payload.get("from", "")
-    to_field = payload.get("to", "")
-    from_me = payload.get("fromMe", False)
-
-    # 🔥 CORREÇÃO: Se for mensagem enviada (fromMe=True), o contato é o destinatário (to)
-    if from_me and to_field:
-        phone = _clean_waha_chat_id(to_field)
-        logger.info(f"[WAHA Normalize] Mensagem enviada (fromMe), usando destinatário: {phone}")
-
-    # Extrair telefone real do SenderAlt (formato: "5500000000004:96@s.whatsapp.net")
-    elif sender_alt and "@s.whatsapp.net" in sender_alt:
-        # Remove ":96@s.whatsapp.net" para pegar apenas o telefone
-        phone = sender_alt.split(":")[0] if ":" in sender_alt else sender_alt.split("@")[0]
-    elif payload.get("author"):
-        # Fallback: usar author (para grupos)
-        phone = _clean_waha_chat_id(payload["author"])
-    else:
-    # Fallback final: usar from normalizado
-        # 🔥 PROTEÇÃO CONTRA IDs LID (Linked Device)
-        # Se vier de @lid e não tivermos conseguido extrair do SenderAlt ou author,
-        # tentar resolver o LID via API do WAHA.
-        if "@lid" in from_field:
-            if not sender_alt and not payload.get("author"):
-                # Tentar extrair de _data.id.remote se for diferente e não for LID
-                remote = payload.get("_data", {}).get("id", {}).get("remote", "")
-                if remote and "@lid" not in remote:
-                    phone = _clean_waha_chat_id(remote)
-                else:
-                    # TENTATIVA DE RESOLUÇÃO VIA API
-                    # Precisamos resolver o LID para um número real
-                    try:
-                        from backend.integrations.waha_sdk import get_client
-                        from backend.config import WAHA_API_KEY, WAHA_BASE_URL
-
-                        session_name = waha_data.get("session", "default")
-
-                        if WAHA_API_KEY:
-                            logger.info(f"[WAHA Normalize] Tentando resolver LID {from_field} via API...")
-                            client = get_client(base_url=WAHA_BASE_URL, api_key=WAHA_API_KEY)
-                            resolved_phone = client.get_phone_by_lid(session_name, from_field)
-
-                            if resolved_phone:
-                                phone = resolved_phone
-                                logger.info(f"[WAHA Normalize] ✅ LID resolvido com sucesso: {from_field} -> {phone}")
-                            else:
-                                logger.warning(f"[WAHA Normalize] ⚠️ Falha ao resolver LID via API: {from_field}")
-                                phone = None
-                        else:
-                             logger.warning(f"[WAHA Normalize] WAHA_API_KEY não configurada, não é possível resolver LID.")
-                             phone = None
-
-                    except Exception as e:
-                        logger.error(f"[WAHA Normalize] Erro ao tentar resolver LID: {e}")
-                        phone = None
-            else:
-                 phone = _clean_waha_chat_id(from_field)
-        else:
-             phone = _clean_waha_chat_id(from_field)
-
-    # Preservar o "from" original para responder (pode ser @lid, @c.us, etc)
-    reply_to_chat_id = from_field  # Usar este ID para enviar resposta
+    phone, reply_to_chat_id = _extract_waha_contact_phone(waha_data, payload)
+    from_me = bool(payload.get("fromMe", False))
 
     # Extrair tipo de mensagem
     # WAHA guarda o tipo real em _data.Info.MediaType (ex: "vcard", "image", "audio")
@@ -827,9 +1496,13 @@ def normalize_waha_payload(waha_data: Dict[str, Any]) -> Dict[str, Any]:
         logger.info(f"[WAHA Normalize] Sticker detectado: {normalized['sticker']}")
 
     elif internal_type == "file":
+        file_media = _waha_media_info(payload)
         normalized["file"] = {
             "fileUrl": _waha_media_url(payload),
-            "fileName": payload.get("filename", "") or _waha_media_info(payload).get("filename", "arquivo")
+            "fileName": payload.get("filename", "") or file_media.get("filename", "arquivo"),
+            "mimeType": file_media.get("mimetype", ""),
+            "fileSize": file_media.get("filesize"),
+            "caption": payload.get("caption") or payload.get("body", ""),
         }
         logger.info(f"[WAHA Normalize] Arquivo detectado: {normalized['file']}")
 
@@ -843,7 +1516,7 @@ def _parse_waha_vcard_string(vcard_string: str, body_text: str) -> Dict[str, Any
     Parse de string vCard WAHA (baseado em documentação oficial)
 
     Exemplo real:
-    "BEGIN:VCARD\nVERSION:3.0\nFN:João Silva\nTEL;type=CELL;waid=5500000000009:+55 00 00000-0000\nEND:VCARD"
+    "BEGIN:VCARD\nVERSION:3.0\nFN:João Silva\nTEL;type=CELL;waid=14155550102:+55 11 99988-7766\nEND:VCARD"
     """
 
     result = {
@@ -858,7 +1531,7 @@ def _parse_waha_vcard_string(vcard_string: str, body_text: str) -> Dict[str, Any
             result["displayName"] = fn_match.group(1).strip()
 
         # Extrair telefone do TEL
-        # Formato: TEL;type=CELL;waid=5500000000009:+55 00 00000-0000
+        # Formato: TEL;type=CELL;waid=<pais><ddd><numero>:<telefone formatado>
         tel_match = re.search(r'TEL[^:]*:([^\n]+)', vcard_string)
         if tel_match:
             phone_raw = tel_match.group(1).strip()
@@ -877,7 +1550,12 @@ def _parse_waha_vcard_string(vcard_string: str, body_text: str) -> Dict[str, Any
     return result
 
 
-@app.task(bind=True, max_retries=None)
+@app.task(
+    bind=True,
+    max_retries=None,
+    soft_time_limit=WAHA_INBOUND_SOFT_TIME_LIMIT_SECONDS,
+    time_limit=WAHA_INBOUND_TIME_LIMIT_SECONDS,
+)
 def process_incoming_waha_message(self, task_data: Dict[str, Any]):
     """
     Processa mensagem recebida do WAHA
@@ -905,7 +1583,28 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
 
     try:
         waha_payload = task_data.get("payload", {})
-        session_name = task_data.get("session_name")
+        raw_inbound_provider = str(
+            task_data.get("provider") or "waha"
+        ).strip().lower()
+        try:
+            inbound_provider = normalize_provider(raw_inbound_provider)
+        except ValueError:
+            inbound_provider = "legacy"
+        session_name = str(task_data.get("session_name") or "").strip() or None
+        phone_number_id = str(task_data.get("phone_number_id") or "").strip() or None
+        conversation_provider, conversation_external_account_id = (
+            _inbound_provider_identity(
+                provider=inbound_provider,
+                session_name=session_name,
+                phone_number_id=phone_number_id,
+            )
+        )
+        conversation_channel = _whatsapp_channel_key(
+            provider=conversation_provider,
+            external_account_id=conversation_external_account_id,
+        )
+        channel_display_phone: Optional[str] = None
+        channel_display_name: Optional[str] = session_name
         audit_id = task_data.get("audit_id")
         company_id = task_data.get("company_id")
         requested_operational_epoch = task_data.get("operational_epoch")
@@ -917,6 +1616,11 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
         )
         if not company_id:
             logger.warning("[WAHA Task] Empresa bloqueada; evento descartado company_id=%s", company_id)
+            _finish_cancelled_whatsapp_audit(
+                db,
+                audit_id,
+                reason="Empresa ausente ou inválida durante o processamento",
+            )
             return {"status": "cancelled", "reason": "company_access_epoch_invalid"}
 
         try:
@@ -941,6 +1645,11 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
                 "[WAHA Task] Empresa bloqueada antes da admissão; evento cancelado company_id=%s",
                 company_id,
             )
+            _finish_cancelled_whatsapp_audit(
+                db,
+                audit_id,
+                reason="Empresa bloqueada antes da admissão do evento",
+            )
             return {"status": "cancelled", "reason": "company_access_epoch_invalid"}
         else:
             # Libera o fence antes do processamento potencialmente longo.
@@ -952,6 +1661,11 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
             requested_operational_epoch,
         ):
             logger.warning("[WAHA Task] Empresa bloqueada; evento descartado company_id=%s", company_id)
+            _finish_cancelled_whatsapp_audit(
+                db,
+                audit_id,
+                reason="Epoch operacional inválido durante o processamento",
+            )
             return {"status": "cancelled", "reason": "company_access_epoch_invalid"}
 
         operational_epoch = (
@@ -960,12 +1674,83 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
             else int(requested_operational_epoch)
         )
 
+        if inbound_provider == "meta_cloud":
+            # Revalida o tenant dentro do worker: um payload de outra integracao
+            # nunca pode herdar o company_id recebido da fila.
+            from backend.integrations.meta_whatsapp_cloud import (
+                MetaWhatsAppCloudClient,
+                materialize_meta_inbound_media,
+            )
+            from backend.integrations.whatsapp_provider import WhatsAppConfig
+
+            expected_phone_number_id = str(phone_number_id or "").strip()
+            provider_config = WhatsAppConfig.from_company(
+                int(company_id),
+                db,
+                provider="meta_cloud",
+                external_account_id=expected_phone_number_id or None,
+            )
+            configured_phone_number_id = str(
+                provider_config.config.get("phone_number_id")
+                if provider_config and provider_config.is_meta_cloud()
+                else ""
+            ).strip()
+            if (
+                not provider_config
+                or not provider_config.is_meta_cloud()
+                or not expected_phone_number_id
+                or configured_phone_number_id != expected_phone_number_id
+            ):
+                logger.error(
+                    "[Meta Task] Envelope rejeitado por divergencia de tenant company_id=%s",
+                    company_id,
+                )
+                if audit_id:
+                    update_audit_status(
+                        db,
+                        audit_id,
+                        "ignored",
+                        error="Integracao Meta inativa ou Phone Number ID divergente",
+                    )
+                return {"status": "ignored", "reason": "meta_tenant_mismatch"}
+
+            conversation_provider = "meta_cloud"
+            conversation_external_account_id = configured_phone_number_id
+            conversation_channel = _whatsapp_channel_key(
+                provider=conversation_provider,
+                external_account_id=conversation_external_account_id,
+            )
+            channel_display_phone = str(
+                provider_config.config.get("display_phone_number") or ""
+            ).strip() or None
+            channel_display_name = str(
+                provider_config.config.get("verified_name") or ""
+            ).strip() or None
+
+            meta_client = MetaWhatsAppCloudClient(
+                access_token=provider_config.config["access_token"],
+                phone_number_id=configured_phone_number_id,
+                waba_id=provider_config.config.get("waba_id"),
+                graph_api_version=provider_config.config.get("graph_api_version"),
+            )
+            waha_payload = materialize_meta_inbound_media(
+                waha_payload,
+                client=meta_client,
+                company_id=int(company_id),
+                media_directory=str(get_meta_whatsapp_media_root()),
+            )
+
         # Extrair campos do payload original para uso em toda a função
         payload_original = waha_payload.get("payload", {})
-        sender_lid = payload_original.get("from", "")  # Ex: 000000000000002@lid
+        sender_lid = payload_original.get("from", "")  # Ex: 113924057886823@lid
         debug_mode = task_data.get("debug_mode", False)
 
-        logger.info(f"[WAHA Task] Processando mensagem WAHA para company_id={company_id}, session={session_name}")
+        logger.info(
+            "[WhatsApp Task] Processando inbound provider=%s company_id=%s session=%s",
+            inbound_provider,
+            company_id,
+            session_name,
+        )
         if debug_mode:
             logger.warning(f"[WAHA Task] 🔍 DEBUG MODE ATIVO - Processando TODOS os tipos de eventos")
 
@@ -1032,6 +1817,14 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
                     ack_status=ack_status,
                     ack_name=ack_name,
                 )
+                if not updated:
+                    _retry_waha_ack_after_missing_local_message(
+                        self,
+                        db=db,
+                        task_data=task_data,
+                        audit_id=audit_id,
+                        message_id=message_id,
+                    )
                 if audit_id:
                     update_audit_status(
                         db,
@@ -1142,6 +1935,11 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
         sender_name = normalized_data.get("senderName", chat_name)
         from_me = normalized_data.get("fromMe", False)
         message_id = normalized_data.get("messageId", f"waha_{uuid.uuid4()}")
+        provider_message_timestamp = _meta_provider_timestamp(
+            normalized_data.get("momment"),
+            inbound_provider,
+            server_received_at=task_data.get("server_received_at"),
+        )
 
         # Processar eventos especiais - especialmente poll.vote e message.ack
         # 🆕 CAPTURAR CONTEÚDO NO MESSAGE.ANY (antes do message.ack)
@@ -1465,6 +2263,7 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
                         "messageId": message_id,
                         "momment": str(timestamp),
                         "company_id": company_id,
+                        "clientId": int(client_id_db),
                         "fromApi": False,
                         "provider": "waha"
                     }
@@ -1609,6 +2408,34 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
 
         client_id_db = row_owner.client_id
 
+        # Continuidade BR/LID: se a conversa já começou em um alias (com/sem 9)
+        # ou no mesmo chat LID, reutilizar o telefone canônico antes de salvar
+        # mensagem e agendar o agente. Sem isso o inbound cai em contato paralelo
+        # e o tagFilter/workforce para no lead errado.
+        sender_lid_for_identity = str(
+            sender_lid
+            or normalized_data.get("reply_to_chat_id")
+            or normalized_data.get("replyToChatId")
+            or ""
+        ).strip()
+        if phone and phone != "desconhecido":
+            canonical_phone = resolve_inbound_phone_identity(
+                db,
+                int(client_id_db),
+                int(company_id),
+                str(phone),
+                sender_lid=sender_lid_for_identity or None,
+            )
+            if canonical_phone and canonical_phone != phone:
+                logger.info(
+                    "[WAHA Task] Telefone canônico reutilizado: %s -> %s (lid=%s)",
+                    phone,
+                    canonical_phone,
+                    sender_lid_for_identity or "-",
+                )
+                phone = canonical_phone
+                normalized_data["phone"] = canonical_phone
+
         # Detectar tipo de mensagem e extrair conteúdo
         msg_type = "unknown"
         content = ""
@@ -1652,9 +2479,26 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
             logger.info("[WAHA Task] Sticker recebido: url_present=%s", bool(content))
         elif "file" in normalized_data:
             msg_type = "file"
-            file_url = normalized_data["file"].get("fileUrl", "")
-            file_name = normalized_data["file"].get("fileName", "")
-            content = file_url  # Salvar URL no content
+            file_data = normalized_data["file"]
+            file_url = file_data.get("fileUrl", "")
+            file_name = file_data.get("fileName", "")
+            file_mimetype = file_data.get("mimeType", "")
+            content = (
+                json.dumps(
+                    {
+                        "url": file_url,
+                        "filename": file_name or "arquivo",
+                        "mimeType": file_mimetype or "application/octet-stream",
+                        "fileSize": file_data.get("fileSize"),
+                        "caption": file_data.get("caption", ""),
+                    },
+                    ensure_ascii=False,
+                )
+                if file_url and inbound_provider == "meta_cloud"
+                else file_url
+                if file_url
+                else ""
+            )
             logger.info(
                 "[WAHA Task] Arquivo recebido: url_present=%s file_name_present=%s",
                 bool(content),
@@ -1664,6 +2508,7 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
         # Salvar mensagem no BD (se não for fromMe ou não for fromApi)
         sender_phone_db = "me" if from_me else phone
         sender_name_db = sender_name if sender_name else None
+        contact_name = sender_name
         contact_photo_for_payload = ""
 
         # WAHA informa a origem em source=api|app para mensagens fromMe.
@@ -1677,6 +2522,7 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
         # Precisam existir em todos os caminhos (from_api=True/False).
         was_inserted = False
         was_updated = False
+        conversation_context: Optional[WhatsAppConversationContext] = None
 
         if from_api:
             logger.info(f"[WAHA Task] 🎯 Mensagem marcada como fromApi=true (source={message_source})")
@@ -1687,82 +2533,204 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
         # IMPORTANTE: isso precisa rodar para mensagens recebidas também (from_api=False),
         # caso contrário elas não são persistidas na tabela messages.
         zapi_message_id = message_id  # Usar message_id do WAHA
-        existing = db.execute(text("""
-                SELECT id, message_type, content, sender_name
-                FROM messages
-                WHERE zapi_message_id = :zapi_message_id
-                LIMIT 1
-        """), {"zapi_message_id": zapi_message_id}).fetchone()
+        existing = _find_message_by_provider_id(
+            db,
+            zapi_message_id,
+            include_conversation=True,
+            company_id=company_id,
+            provider=conversation_provider,
+            external_account_id=conversation_external_account_id,
+        )
+        if existing:
+            conversation_context = _existing_message_conversation_context(
+                db,
+                existing_message=existing,
+                company_id=company_id,
+                client_id=client_id_db,
+            )
+            if conversation_context is not None:
+                conversation_channel = _whatsapp_channel_key(
+                    provider=conversation_context.provider,
+                    external_account_id=conversation_context.external_account_id,
+                    channel_account_id=conversation_context.channel_account_id,
+                )
 
         if not existing:
-            try:
-                    # ---------------------------------------------------------
-                    # FIX: Converter URL interna do WAHA para Rota Proxy (ANTES DE SALVAR)
-                    # ---------------------------------------------------------
-                    if content and _extract_waha_file_path(content):
-                        logger.info("[FIX] URL WAHA detectada; content do banco mantido para compatibilidade")
-                    # ---------------------------------------------------------
+            # Impedir salvamento de mensagens unknown ou vazias antes de abrir
+            # a seção crítica de persistência.
+            if msg_type == 'unknown' or (not content and msg_type != 'contact'):
+                logger.warning(f"[WAHA Task] 🛑 BLOQUEANDO salvamento de mensagem inválida: type={msg_type}, content_len={len(str(content)) if content else 0}")
+                if audit_id:
+                    update_audit_status(db, audit_id, "ignored", error="Tipo desconhecido ou contudo vazio")
+                return
 
-                    # 🔥 GUARD CLAUSE: Impedir salvamento de mensagens unknown ou vazias
-                    if msg_type == 'unknown' or (not content and msg_type != 'contact'):
-                        logger.warning(f"[WAHA Task] 🛑 BLOQUEANDO salvamento de mensagem inválida: type={msg_type}, content_len={len(str(content)) if content else 0}")
-                        if audit_id:
-                            update_audit_status(db, audit_id, "ignored", error="Tipo desconhecido ou contudo vazio")
-                        return
+            def _persist_new_message() -> None:
+                nonlocal conversation_channel, conversation_context
 
+                # ---------------------------------------------------------
+                # FIX: Converter URL interna do WAHA para Rota Proxy (ANTES DE SALVAR)
+                # ---------------------------------------------------------
+                if content and _extract_waha_file_path(content):
+                    logger.info("[FIX] URL WAHA detectada; content do banco mantido para compatibilidade")
+                # ---------------------------------------------------------
+
+                unread_increment = (
+                    0 if from_me or sender_name_db == "LLM" else 1
+                )
+                if not from_me:
+                    contact_id = _upsert_inbound_contact(
+                        db,
+                        client_id=client_id_db,
+                        company_id=company_id,
+                        phone=phone,
+                        name=contact_name,
+                        sender_lid=sender_lid,
+                        unread_increment=unread_increment,
+                    )
+                else:
+                    # Mensagens próprias externas só ganham conversa quando o
+                    # contato já existe; o webhook nunca cria CRM pelo fromMe.
+                    contact_id = _find_existing_contact_id(
+                        db,
+                        client_id=client_id_db,
+                        company_id=company_id,
+                        phone=phone,
+                    )
+
+                if contact_id is not None:
+                    conversation_context = resolve_inbound_conversation(
+                        db,
+                        company_id=int(company_id),
+                        client_id=int(client_id_db),
+                        contact_id=int(contact_id),
+                        provider=conversation_provider,
+                        external_account_id=conversation_external_account_id,
+                        display_phone_number=channel_display_phone,
+                        display_name=channel_display_name,
+                    )
+                    conversation_channel = _whatsapp_channel_key(
+                        provider=conversation_context.provider,
+                        external_account_id=conversation_context.external_account_id,
+                        channel_account_id=conversation_context.channel_account_id,
+                    )
+
+                db.execute(text("""
+                    INSERT INTO messages
+                           (client_id, company_id, contact_phone, message_type, content,
+                            sender_phone, sender_name, from_me, zapi_message_id, delivery_status,
+                            reply_to, conversation_id, timestamp)
+                    VALUES (:client_id, :company_id, :contact_phone, :message_type, :content,
+                            :sender_phone, :sender_name, :from_me, :zapi_message_id, :delivery_status,
+                            CAST(:reply_to AS JSONB), :conversation_id,
+                            COALESCE(:provider_timestamp, CURRENT_TIMESTAMP))
+                """), {
+                    "client_id": client_id_db,
+                    "company_id": company_id,
+                    "contact_phone": phone,
+                    "message_type": msg_type,
+                    "content": content,
+                    "sender_phone": sender_phone_db,
+                    "sender_name": sender_name_db,
+                    "from_me": from_me,
+                    "zapi_message_id": zapi_message_id,
+                    "delivery_status": "sent" if from_me else None,
+                    "reply_to": json.dumps(reply_to_metadata) if reply_to_metadata else None,
+                    "conversation_id": (
+                        conversation_context.conversation_id
+                        if conversation_context is not None
+                        else None
+                    ),
+                    "provider_timestamp": provider_message_timestamp,
+                })
+
+                _touch_whatsapp_conversation(
+                    db,
+                    conversation_id=(
+                        conversation_context.conversation_id
+                        if conversation_context is not None
+                        else None
+                    ),
+                    unread_increment=unread_increment,
+                    message_timestamp=provider_message_timestamp,
+                )
+
+                if from_me:
+                    # Mensagens próprias nunca criam contato, mas devem
+                    # manter a ordenação da conversa quando ele já existe.
                     db.execute(text("""
-                        INSERT INTO messages
-                               (client_id, company_id, contact_phone, message_type, content,
-                                sender_phone, sender_name, from_me, zapi_message_id, delivery_status, reply_to)
-                        VALUES (:client_id, :company_id, :contact_phone, :message_type, :content,
-                                :sender_phone, :sender_name, :from_me, :zapi_message_id, :delivery_status, CAST(:reply_to AS JSONB))
+                        UPDATE contacts
+                        SET last_message_at = CURRENT_TIMESTAMP
+                        WHERE client_id = :client_id
+                          AND company_id = :company_id
+                          AND phone = :contact_phone
                     """), {
                         "client_id": client_id_db,
                         "company_id": company_id,
                         "contact_phone": phone,
-                        "message_type": msg_type,
-                        "content": content,
-                        "sender_phone": sender_phone_db,
-                        "sender_name": sender_name_db,
-                        "from_me": from_me,
-                        "zapi_message_id": zapi_message_id,
-                        "delivery_status": "sent" if from_me else None,
-                        "reply_to": json.dumps(reply_to_metadata) if reply_to_metadata else None,
                     })
 
-                    # Atualizar last_message_at
-                    db.execute(text("""
-                        UPDATE contacts
-                        SET last_message_at = NOW()
-                        WHERE client_id = :client_id AND phone = :contact_phone
-                    """), {
-                        "client_id": client_id_db,
-                        "contact_phone": phone
-                    })
+                db.commit()
 
-                    db.commit()
-                    was_inserted = True
+                # Rastrear resposta de campanha somente após a persistência.
+                if not from_me:
+                    try:
+                        from backend.utils.campaign_reply_tracker import check_and_mark_campaign_reply
+                        check_and_mark_campaign_reply(db, company_id, phone)
+                    except Exception as e:
+                        logger.error(f"[WAHA Task] Erro ao rastrear resposta de campanha: {e}")
+
+            try:
+                existing, was_inserted = _persist_message_once_under_delivery_lock(
+                    db,
+                    company_id=company_id,
+                    phone=phone,
+                    from_me=from_me,
+                    zapi_message_id=zapi_message_id,
+                    persist_new=_persist_new_message,
+                    channel=conversation_channel,
+                    provider=conversation_provider,
+                    external_account_id=conversation_external_account_id,
+                )
+                if was_inserted:
                     logger.info(f"[WAHA Task] Mensagem salva: message_id={zapi_message_id}")
-
-                    # 🆕 RASTREAR RESPOSTA DE CAMPANHA (se não for from_me)
-                    if not from_me:
-                        try:
-                            from backend.utils.campaign_reply_tracker import check_and_mark_campaign_reply
-                            check_and_mark_campaign_reply(db, company_id, phone)
-                        except Exception as e:
-                            logger.error(f"[WAHA Task] Erro ao rastrear resposta de campanha: {e}")
             except Exception as e:
                 # Race condition: outro worker salvou primeiro
                 if "duplicate key" in str(e).lower() or "unique constraint" in str(e).lower():
                     logger.warning(f"[WAHA Task] Mensagem já foi salva por outro worker (race condition): {zapi_message_id}")
                     db.rollback()
                     # Re-lerificar para possível update
-                    existing = db.execute(text("""
-                            SELECT id, message_type, content, sender_name
-                            FROM messages
-                            WHERE zapi_message_id = :zapi_message_id
-                            LIMIT 1
-                    """), {"zapi_message_id": zapi_message_id}).fetchone()
+                    existing = _find_message_by_provider_id(
+                        db,
+                        zapi_message_id,
+                        include_conversation=True,
+                        company_id=company_id,
+                        conversation_id=(
+                            conversation_context.conversation_id
+                            if conversation_context is not None
+                            else None
+                        ),
+                        provider=conversation_provider,
+                        external_account_id=conversation_external_account_id,
+                    )
+                    if existing:
+                        conversation_context = (
+                            _existing_message_conversation_context(
+                                db,
+                                existing_message=existing,
+                                company_id=company_id,
+                                client_id=client_id_db,
+                            )
+                        )
+                        if conversation_context is not None:
+                            conversation_channel = _whatsapp_channel_key(
+                                provider=conversation_context.provider,
+                                external_account_id=(
+                                    conversation_context.external_account_id
+                                ),
+                                channel_account_id=(
+                                    conversation_context.channel_account_id
+                                ),
+                            )
                 else:
                     # Outro erro - propagar
                     raise
@@ -1805,6 +2773,15 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
                     db.rollback()
             else:
                 logger.info(f"[WAHA Task] ℹ️ Mensagem já existe e não requer atualização: {zapi_message_id}")
+                if not from_me:
+                    if audit_id:
+                        update_audit_status(
+                            db,
+                            audit_id,
+                            "completed",
+                            error="Mensagem duplicada ignorada",
+                        )
+                    return
 
         # Salvar no arquivo de memória (se não for from_me)
         if not from_me:
@@ -1974,112 +2951,6 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
 
             except Exception as e:
                 logger.error(f"[WAHA Task] ❌ Erro ao processar vCard como indicação: {e}")
-
-        # 🔥 CORREÇÃO: APENAS criar/atualizar contatos para mensagens RECEBIDAS (fromMe=false)
-        # Mensagens fromMe=true (enviadas por nós) não devem criar contatos
-        # Isso evita criar contatos com IDs de canais (@lid) ou números falsos
-        if not from_me:
-            contact_name = sender_name
-
-            contact_exists = db.execute(text("""
-                SELECT id, company_id, name
-                FROM contacts
-                WHERE client_id = :client_id
-                  AND phone = :phone
-            """), {"client_id": client_id_db, "phone": phone}).fetchone()
-
-            if contact_exists:
-                if contact_exists.company_id != company_id:
-                    # Criar novo contato para esta empresa
-                    db.execute(text("""
-                        INSERT INTO contacts
-                            (client_id, company_id, phone, name, sender_lid, source_id, thumbnail_url, last_message_at)
-                        VALUES (:client_id, :company_id, :phone, :name, :sender_lid, :source_id, :thumbnail_url, NOW())
-                        ON CONFLICT (client_id, company_id, phone) DO UPDATE
-                        SET name = EXCLUDED.name,
-                            sender_lid = EXCLUDED.sender_lid,
-                            source_id = EXCLUDED.source_id,
-                            thumbnail_url = EXCLUDED.thumbnail_url,
-                            last_message_at = NOW()
-                    """), {
-                        "client_id": client_id_db,
-                        "company_id": company_id,
-                        "phone": phone,
-                        "name": contact_name,
-                        "sender_lid": sender_lid,
-                        "source_id": None,  # Indicações não usam source_id de anúncios
-                        "thumbnail_url": None  # Indicações não usam thumbnail_url de anúncios
-                    })
-                else:
-                    # Atualizar contato existente
-                    db.execute(text("""
-                        UPDATE contacts
-                        SET name = CASE
-                                   WHEN name IS NULL OR name = '' OR name = :phone
-                                   THEN :name
-                                   ELSE name
-                                   END,
-                            sender_lid = COALESCE(:sender_lid, sender_lid),
-                            source_id = CASE
-                                         WHEN :source_id IS NOT NULL AND :source_id != ''
-                                         THEN :source_id
-                                         ELSE source_id
-                                         END,
-                            thumbnail_url = CASE
-                                             WHEN :thumbnail_url IS NOT NULL AND :thumbnail_url != ''
-                                             THEN :thumbnail_url
-                                             ELSE thumbnail_url
-                                             END,
-                            last_message_at = NOW()
-                        WHERE client_id = :client_id
-                          AND company_id = :company_id
-                          AND phone = :phone
-                    """), {
-                        "name": contact_name,
-                        "phone": phone,
-                        "client_id": client_id_db,
-                        "company_id": company_id,
-                        "sender_lid": sender_lid,
-                        "source_id": None,  # Indicações não usam source_id de anúncios
-                        "thumbnail_url": None  # Indicações não usam thumbnail_url de anúncios
-                    })
-            else:
-                # Criar novo contato
-                db.execute(text("""
-                    INSERT INTO contacts
-                        (client_id, company_id, phone, name, sender_lid, source_id, thumbnail_url, last_message_at)
-                    VALUES (:client_id, :company_id, :phone, :name, :sender_lid, :source_id, :thumbnail_url, NOW())
-                """), {
-                    "client_id": client_id_db,
-                    "company_id": company_id,
-                    "phone": phone,
-                    "name": contact_name,
-                    "sender_lid": sender_lid,
-                    "source_id": None,  # Indicações não usam source_id de anúncios
-                    "thumbnail_url": None  # Indicações não usam thumbnail_url de anúncios
-                })
-
-            db.commit()
-            logger.info(f"[WAHA Task] Contato atualizado: phone={phone}, name={contact_name}")
-        else:
-            logger.info(f"[WAHA Task] ⏭️ Mensagem fromMe=true ignorada para criação de contato: phone={phone}")
-
-        # ===== INCREMENTAR UNREAD_COUNT =====
-        # Incrementar contador apenas para mensagens recebidas (não do operador/LLM)
-        if not from_me and sender_name_db != "LLM":
-            db.execute(text("""
-                UPDATE contacts
-                SET unread_count = unread_count + 1
-                WHERE client_id = :client_id
-                  AND company_id = :company_id
-                  AND phone = :phone
-            """), {
-                "client_id": client_id_db,
-                "company_id": company_id,
-                "phone": phone
-            })
-            db.commit()
-            logger.info(f"[WAHA Task] unread_count incrementado para o contato {phone}.")
 
         # ===== BUSCAR FOTO DE PERFIL DO CONTATO =====
         # Buscar foto via WAHA, persistir localmente como WebP e atualizar o contato.
@@ -2449,6 +3320,40 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
 
         db.commit()
 
+        # Reiniciar a janela de silêncio apenas para um inbound que acabou de ser
+        # persistido. Webhooks repetidos/enriquecimentos não podem reagendar de novo.
+        if not from_me and was_inserted and lead_id_found:
+            try:
+                from backend.services.agent_dynamic_followup_service import (
+                    reschedule_dynamic_followups_for_inbound_message,
+                )
+
+                dynamic_followup_result = reschedule_dynamic_followups_for_inbound_message(
+                    db,
+                    company_id=int(company_id),
+                    lead_id=int(lead_id_found),
+                    phone=str(phone),
+                )
+                if dynamic_followup_result.get("rescheduled"):
+                    logger.info(
+                        "[WAHA Task] Follow-up dinâmico reagendado após inbound persistido: lead_id=%s result=%s",
+                        lead_id_found,
+                        dynamic_followup_result,
+                    )
+                if dynamic_followup_result.get("enqueue_failed"):
+                    logger.error(
+                        "[WAHA Task] Reagendamento persistido, mas enqueue do follow-up falhou: lead_id=%s result=%s",
+                        lead_id_found,
+                        dynamic_followup_result,
+                    )
+            except Exception as dynamic_followup_error:
+                db.rollback()
+                logger.exception(
+                    "[WAHA Task] Falha ao reagendar follow-up dinâmico após inbound persistido: lead_id=%s error=%s",
+                    lead_id_found,
+                    dynamic_followup_error,
+                )
+
         # Salvar mídia de campanha de anúncios (se existir)
         # Extrair dados do payload normalizado
         source_id = normalized_data.get('sourceId')
@@ -2502,12 +3407,28 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
             "providerMessageId": message_id,
             "momment": normalized_data.get("momment", ""),
             "company_id": company_id,
+            "clientId": int(client_id_db),
             "fromApi": from_api,
             "source": message_source,
             "status": "sent" if from_me else None,
             "replyTo": reply_to_metadata,
             "reactions": [],
-            "provider": "waha"  # Identificador do provider
+            "provider": (
+                conversation_context.provider
+                if conversation_context is not None
+                else conversation_provider
+            ),
+            "conversationId": (
+                conversation_context.conversation_id
+                if conversation_context is not None
+                else None
+            ),
+            "channelAccountId": (
+                conversation_context.channel_account_id
+                if conversation_context is not None
+                else None
+            ),
+            "channel": conversation_channel,
         }
 
         # 🔥 CORREÇÃO: Adicionar campos específicos por tipo para mídias
@@ -2569,6 +3490,20 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
             logger.info("[WAHA Task] Payload vídeo criado: video_url_present=%s", bool(proxy_video_url))
         elif msg_type == "contact":
             message_payload["contact"] = normalized_data.get("contact", {})
+        elif msg_type == "file":
+            file_data = normalized_data.get("file", {})
+            file_url = file_data.get("fileUrl") or content
+            file_name = file_data.get("fileName") or "arquivo"
+            mime_type = file_data.get("mimeType") or "application/octet-stream"
+            message_payload["file"] = {
+                "fileUrl": file_url,
+                "url": file_url,
+                "fileName": file_name,
+                "filename": file_name,
+                "mimeType": mime_type,
+                "fileSize": file_data.get("fileSize"),
+                "caption": file_data.get("caption", ""),
+            }
 
         # VERIFICAÇÃO DE DUPLICAÇÃO: Verificar se é uma mensagem enviada via frontend
         from backend.integrations.message_tracker import message_tracker
@@ -2631,7 +3566,8 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
                 logger.info("[WAHA Task] Transcrevendo áudio: content_present=%s", bool(content))
                 user_text = transcribe_audio(
                     content,
-                    api_key=_company_openai_key_for_media(db, company_id),
+                    api_key=_company_ai_key_for_media(db, company_id),
+                    company_id=int(company_id),
                 )
                 if not user_text:
                     user_text = "[Áudio recebido - Não foi possível transcrever o áudio]"
@@ -2639,7 +3575,8 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
                 logger.info("[WAHA Task] Transcrevendo vídeo: content_present=%s", bool(content))
                 user_text = transcribe_video(
                     content,
-                    api_key=_company_openai_key_for_media(db, company_id),
+                    api_key=_company_ai_key_for_media(db, company_id),
+                    company_id=int(company_id),
                 )
                 if not user_text:
                     user_text = "[Vídeo recebido - Não foi possível transcrever o áudio do vídeo]"
@@ -2664,168 +3601,101 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
 
         # Verificar human_mode
         if not from_me:
-            row_human_mode = db.execute(text("""
-                SELECT human_mode
-                FROM contacts
-                WHERE client_id = :client_id
-                  AND company_id = :company_id
-                  AND phone = :phone
-                LIMIT 1
-            """), {
-                "client_id": client_id_db,
-                "company_id": company_id,
-                "phone": phone
-            }).fetchone()
-
-            if row_human_mode and row_human_mode.human_mode:
-                logger.info("[WAHA Task] Contato com human_mode=True. Pulando LLM.")
+            conversation_id = (
+                conversation_context.conversation_id
+                if conversation_context is not None
+                else None
+            )
+            if _whatsapp_conversation_in_human_mode(
+                db,
+                company_id=company_id,
+                client_id=client_id_db,
+                phone=phone,
+                conversation_id=conversation_id,
+            ):
+                logger.info(
+                    "[WAHA Task] Conversa com human_mode=True. Pulando LLM. "
+                    "conversation_id=%s",
+                    conversation_id,
+                )
                 if audit_id:
                     update_audit_status(db, audit_id, "completed", error="Human mode ativo")
                 return
 
-        # FlowBuilder/AgentWorkforce owns WAHA auto responses. The legacy
-        # ai_response_windows gate is intentionally not used in this path.
+        # FlowBuilder/AgentWorkforce owns WAHA auto responses. The inbound
+        # worker only persists the chat and publishes the flow queue job.
         if not from_me and user_text:
             try:
-                from backend.services.flow_executor_waha import (
-                    execute_flow_message,
-                    get_active_whatsapp_agent_workforce_context,
+                flow_message_data = _build_agent_workforce_flow_message_data(
+                    phone=phone,
+                    sender_name=sender_name,
+                    user_text=user_text,
+                    msg_type=msg_type,
+                    normalized_data=normalized_data,
+                    content=content,
+                    operational_epoch=int(operational_epoch),
+                    conversation_id=(
+                        conversation_context.conversation_id
+                        if conversation_context is not None
+                        else None
+                    ),
+                    channel_account_id=(
+                        conversation_context.channel_account_id
+                        if conversation_context is not None
+                        else None
+                    ),
+                    provider=(
+                        conversation_context.provider
+                        if conversation_context is not None
+                        else conversation_provider
+                    ),
+                    external_account_id=(
+                        conversation_context.external_account_id
+                        if conversation_context is not None
+                        else conversation_external_account_id
+                    ),
+                    channel=conversation_channel,
                 )
-
-                flow_message_data = {
-                    "phone": phone,
-                    "name": sender_name,
-                    "body": user_text,
-                    "type": msg_type if msg_type == "image" else "text",
-                    "timestamp": normalized_data.get("momment", ""),
-                    "messageId": normalized_data.get("messageId"),
-                }
-                if msg_type == "image" and content:
-                    image_payload = {
-                        "imageUrl": content,
-                        "caption": normalized_data.get("image", {}).get("caption", ""),
-                        "mimetype": normalized_data.get("image", {}).get("mimetype", ""),
-                    }
-                    flow_message_data.update(
-                        {
-                            "mediaUrl": content,
-                            "caption": image_payload["caption"],
-                            "mimetype": image_payload["mimetype"],
-                            "image": image_payload,
-                            "images": [image_payload],
-                        }
-                    )
-
-                debounce_context = get_active_whatsapp_agent_workforce_context(db, company_id)
-                if debounce_context and int(debounce_context.get("response_delay_seconds") or 0) > 0:
-                    from backend.worker.agent_workforce_debounce import schedule_debounced_whatsapp_flow
-
-                    scheduled = schedule_debounced_whatsapp_flow(
-                        company_id=company_id,
-                        operational_epoch=int(operational_epoch),
-                        phone=phone,
-                        message_text=user_text,
-                        message_data=flow_message_data,
-                        flow_id=int(debounce_context["flow_id"]),
-                        workforce_id=int(debounce_context["workforce_id"]),
-                        delay_seconds=int(debounce_context["response_delay_seconds"]),
-                    )
-                    if scheduled:
-                        logger.info(
-                            "[WAHA Task] FlowBuilder agendado com agrupamento: company=%s phone=%s flow=%s workforce=%s delay=%ss",
-                            company_id,
-                            phone,
-                            debounce_context.get("flow_id"),
-                            debounce_context.get("workforce_id"),
-                            debounce_context.get("response_delay_seconds"),
-                        )
-                        if audit_id:
-                            update_audit_status(
-                                db,
-                                audit_id,
-                                "completed",
-                                error="FlowBuilder agendado com agrupamento de mensagens",
-                            )
-                        return
-
-                    logger.warning(
-                        "[WAHA Task] Falha ao agendar agrupamento; executando FlowBuilder imediatamente"
-                    )
-
-                flow_result = execute_flow_message(db, company_id, flow_message_data)
-
-                if flow_result:
-                    flow_sent_message = any(
-                        entry.get("node_type") == "sendMessage" and entry.get("success")
-                        for entry in flow_result.get("execution_log", [])
-                    )
-
+                enqueue_result = _enqueue_inbound_whatsapp_flow(
+                    db=db,
+                    company_id=company_id,
+                    operational_epoch=int(operational_epoch),
+                    phone=phone,
+                    user_text=user_text,
+                    flow_message_data=flow_message_data,
+                )
+                enqueue_status = enqueue_result.get("status")
+                enqueue_detail = enqueue_result.get("detail") or "FlowBuilder"
+                if enqueue_status == "scheduled":
                     logger.info(
-                        "[WAHA Task] 🚀 FlowBuilder executed: success=%s nodes=%s flow_id=%s",
-                        flow_result.get("success"),
-                        flow_result.get("nodes_executed", 0),
-                        flow_result.get("flow_id"),
-                    )
-
-                    from backend.services.ai_credit_guard import is_ai_credit_block_result
-
-                    flow_credit_blocked = is_ai_credit_block_result(flow_result) or any(
-                        is_ai_credit_block_result(entry.get("result"))
-                        for entry in flow_result.get("execution_log", [])
-                        if isinstance(entry, dict)
-                    )
-                    if flow_credit_blocked:
-                        logger.info("[WAHA Task] IA bloqueada por saldo de créditos; sem fallback para IA normal")
-                        if audit_id:
-                            update_audit_status(db, audit_id, "completed", error="Créditos de IA esgotados")
-                        return
-
-                    if _flow_result_has_flag(flow_result, "blocked_by_schedule"):
-                        logger.info("[WAHA Task] Equipe de agentes fora do horário configurado; sem fallback legado")
-                        if audit_id:
-                            update_audit_status(db, audit_id, "completed", error="Fora do horário da equipe de agentes")
-                        return
-
-                    inactive_workforce_status = _flow_result_workforce_status(flow_result)
-                    if inactive_workforce_status:
-                        logger.info(
-                            "[WAHA Task] Equipe de agentes status=%s; sem fallback legado",
-                            inactive_workforce_status,
-                        )
-                        if audit_id:
-                            update_audit_status(
-                                db,
-                                audit_id,
-                                "completed",
-                                error=f"Equipe de agentes {inactive_workforce_status}",
-                            )
-                        return
-
-                    if flow_result.get("success") or flow_sent_message:
-                        if audit_id:
-                            status_detail = "FlowBuilder executado" if flow_result.get("success") else flow_result.get("error", "FlowBuilder falhou após envio")
-                            update_audit_status(db, audit_id, "completed", error=status_detail)
-                        return  # Skip normal AI processing while an active flow owns this message
-
-                    flow_error_detail = _flow_result_error(flow_result)
-                    logger.warning(
-                        "[WAHA Task] FlowBuilder falhou antes de enviar mensagem; sem fallback legado. error=%s",
-                        flow_error_detail,
-                    )
-                    if audit_id:
-                        update_audit_status(db, audit_id, "completed", error=flow_error_detail)
-                    return
-                else:
-                    logger.info(
-                        "[WAHA Task] Sem fluxo WhatsApp ativo para company_id=%s; sem fallback legado",
+                        "[WAHA Task] %s company=%s phone=%s mode=%s",
+                        enqueue_detail,
                         company_id,
+                        phone,
+                        enqueue_result.get("mode"),
                     )
                     if audit_id:
-                        update_audit_status(db, audit_id, "completed", error="Sem fluxo WhatsApp ativo")
+                        update_audit_status(db, audit_id, "completed", error=enqueue_detail)
                     return
-
+                if enqueue_status == "failed":
+                    logger.warning(
+                        "[WAHA Task] %s company=%s phone=%s",
+                        enqueue_detail,
+                        company_id,
+                        phone,
+                    )
+                    if audit_id:
+                        update_audit_status(db, audit_id, "failed", error=enqueue_detail)
+                    return
+                logger.info(
+                    "[WAHA Task] Sem fluxo WhatsApp ativo para company_id=%s; sem fallback legado",
+                    company_id,
+                )
+                if audit_id:
+                    update_audit_status(db, audit_id, "completed", error=enqueue_detail)
+                return
             except Exception as flow_error:
-                logger.exception("[WAHA Task] ❌ Erro no FlowBuilder; sem fallback legado")
+                logger.exception("[WAHA Task] ❌ Erro ao enfileirar FlowBuilder; sem fallback legado")
                 if audit_id:
                     update_audit_status(db, audit_id, "completed", error=f"Erro no FlowBuilder: {flow_error}")
                 return
@@ -2904,6 +3774,11 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
                 'funnel_status': funnel_status,
                 'reply_to_chat_id': reply_to_chat_id,  # Preservar ID original para resposta
                 '_operational_epoch': int(operational_epoch),
+                'conversation_id': (
+                    conversation_context.conversation_id
+                    if conversation_context is not None
+                    else None
+                ),
             }
 
             from backend.worker.debounce_tasks import schedule_debounced_processing
@@ -2924,6 +3799,24 @@ def process_incoming_waha_message(self, task_data: Dict[str, Any]):
 
     except Retry:
         raise
+    except SoftTimeLimitExceeded:
+        logger.error(
+            "[WAHA Task] Tempo esgotado no inbound company_id=%s audit_id=%s",
+            task_data.get("company_id"),
+            task_data.get("audit_id"),
+        )
+        audit_id = task_data.get("audit_id")
+        if audit_id:
+            try:
+                update_audit_status(
+                    db,
+                    audit_id,
+                    "failed",
+                    error="Tempo esgotado no inbound WAHA",
+                )
+            except Exception:
+                logger.exception("[WAHA Task] Falha ao marcar auditoria apos timeout")
+        return {"status": "failed", "reason": "soft_time_limit"}
     except Exception as e:
         logger.exception(f"[WAHA Task] Erro ao processar mensagem: {e}")
 
