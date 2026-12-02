@@ -16,6 +16,7 @@ import AgentsPage from './pages/Agents.tsx';
 import AgentBuilder from './pages/AgentBuilder.tsx';
 import CompanyConfigPage from './pages/CompanyConfig.tsx';
 import WhatsAppConnectPage from './pages/WhatsAppConnect.tsx';
+import WhatsAppTemplatesPage from './pages/WhatsAppTemplatesPage.tsx';
 
 // <-- Importe as novas páginas -->
 import SupportGroupIntegration from './pages/SupportGroupIntegration.tsx';
@@ -96,6 +97,7 @@ const App: React.FC = () => {
 
                   {/* Integrações */}
                   <Route path="/whatsapp" element={<WhatsAppConnectPage />} />
+                  <Route path="/whatsapp/templates" element={<WhatsAppTemplatesPage />} />
                   <Route path="/integrations" element={<IntegrationsHub />} />
                   <Route path="/integrations/telegram" element={<TelegramIntegration />} />
                   <Route path="/campaigns/whatsapp" element={<WhatsAppCampaignsPage />} />

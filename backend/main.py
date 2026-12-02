@@ -47,6 +47,9 @@ from fastapi.security import OAuth2PasswordRequestForm
 from backend.routes.integrations.calendar_integration import router as calendar_router
 from backend.routes.integrations.support_group_integration import router as support_group_router
 from backend.routes.integrations.telegram_integration import router as telegram_integration_router
+from backend.routes.meta_whatsapp_integration import router as meta_whatsapp_integration_router
+from backend.routes.meta_whatsapp_webhook import router as meta_whatsapp_webhook_router
+from backend.routes.whatsapp_conversations import router as whatsapp_conversations_router
 from backend.routes import agendamento_routes
 from backend.routes import arquivos, waha_media
 from backend.routes import followups
@@ -346,6 +349,11 @@ app.include_router(media_router)
 app.include_router(prompt_config.router)
 app.include_router(webhook.router, prefix="/webhook")
 app.include_router(waha_routes.router, prefix="/webhook", tags=["waha"])
+app.include_router(
+    meta_whatsapp_webhook_router,
+    prefix="/webhook",
+    tags=["whatsapp-cloud-webhook"],
+)
 app.include_router(waha_routes.router, prefix="/api/waha", tags=["waha-api"])
 app.include_router(contacts_import_router, prefix="/webhook", tags=["contacts_import"])
 app.include_router(contact_archive_router, prefix="/webhook", tags=["contact_archive"])
@@ -361,6 +369,8 @@ app.include_router(account_profile_router, prefix="/api")
 app.include_router(calendar_router, prefix="/api/integrations/calendar", tags=["calendar_integration"])
 app.include_router(support_group_router, prefix="/api/integrations/support-group", tags=["support_group_integration"])
 app.include_router(telegram_integration_router, prefix="/api/integrations/telegram", tags=["telegram_integration"])
+app.include_router(meta_whatsapp_integration_router)
+app.include_router(whatsapp_conversations_router)
 app.include_router(agendamento_routes.router, prefix="/api/agenda")
 app.include_router(arquivos.router, prefix="/api/arquivos", tags=["arquivos"])
 app.include_router(waha_media.router, prefix="/api/waha", tags=["waha-media"])

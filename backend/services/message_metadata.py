@@ -11,6 +11,15 @@ logger = logging.getLogger(__name__)
 
 DeliveryStatus = Optional[str]
 
+DELIVERY_STATUS_ACK = {
+    "sending": 0,
+    "sent": 1,
+    "delivered": 2,
+    "read": 3,
+    "played": 4,
+    "failed": -1,
+}
+
 
 def _as_dict(value: Any) -> Dict[str, Any]:
     if isinstance(value, dict):
@@ -219,6 +228,7 @@ def resolve_waha_reply_to_id(
     company_id: int,
     contact_phone: str,
     reply_to: Any,
+    conversation_id: Optional[int] = None,
 ) -> Optional[str]:
     reply = normalize_reply_request(reply_to)
     if not reply:
@@ -231,32 +241,42 @@ def resolve_waha_reply_to_id(
     if candidate.startswith(("true_", "false_")):
         return candidate
 
+    conversation_filter = (
+        " AND conversation_id = :conversation_id"
+        if conversation_id is not None
+        else ""
+    )
+    query_params = {
+        "company_id": company_id,
+        "contact_phone": contact_phone,
+        "conversation_id": conversation_id,
+    }
     row = None
     if candidate.isdigit():
-        row = db.execute(text("""
+        row = db.execute(text(f"""
             SELECT zapi_message_id
             FROM messages
             WHERE company_id = :company_id
               AND contact_phone = :contact_phone
               AND id = :message_id
+              {conversation_filter}
             LIMIT 1
         """), {
-            "company_id": company_id,
-            "contact_phone": contact_phone,
+            **query_params,
             "message_id": int(candidate),
         }).fetchone()
 
     if not row:
-        row = db.execute(text("""
+        row = db.execute(text(f"""
             SELECT zapi_message_id
             FROM messages
             WHERE company_id = :company_id
               AND contact_phone = :contact_phone
               AND zapi_message_id = :message_id
+              {conversation_filter}
             LIMIT 1
         """), {
-            "company_id": company_id,
-            "contact_phone": contact_phone,
+            **query_params,
             "message_id": candidate,
         }).fetchone()
 
@@ -349,6 +369,36 @@ def update_message_delivery_status(
     if publish:
         publish_metadata_update(company_id, payload)
     return payload
+
+
+def mark_local_message_delivery_failed(
+    db: Session,
+    *,
+    company_id: int,
+    message_db_id: int,
+) -> bool:
+    """Marca uma tentativa local sem ID do provedor como falha terminal."""
+
+    row = db.execute(text("""
+        UPDATE messages
+        SET delivery_status = 'failed',
+            delivery_ack = :failed_ack,
+            delivery_status_updated_at = CURRENT_TIMESTAMP
+        WHERE id = :message_db_id
+          AND company_id = :company_id
+          AND zapi_message_id IS NULL
+          AND (
+                delivery_status = 'sending'
+                OR (delivery_status = 'failed' AND delivery_ack IS NULL)
+              )
+        RETURNING id
+    """), {
+        "message_db_id": message_db_id,
+        "company_id": company_id,
+        "failed_ack": DELIVERY_STATUS_ACK["failed"],
+    }).fetchone()
+    db.commit()
+    return row is not None
 
 
 def update_message_reactions(

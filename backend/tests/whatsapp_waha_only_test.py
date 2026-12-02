@@ -438,33 +438,49 @@ def test_update_message_delivery_status_does_not_update_ambiguous_stanza_id():
     assert db.commits == 1
 
 
-def test_update_waha_ack_delivery_status_retries_when_ack_races_insert(monkeypatch):
-    calls = []
-    sleeps = []
+def test_waha_ack_retry_reschedules_task_while_local_message_is_missing():
+    scheduled = []
 
-    def fake_update_message_delivery_status(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            return None
-        return {"status": kwargs["status"], "messageId": kwargs["provider_message_id"]}
+    class FakeTask:
+        def retry(self, **kwargs):
+            scheduled.append(kwargs)
+            raise RuntimeError("retry agendado")
 
-    monkeypatch.setattr(waha_worker, "update_message_delivery_status", fake_update_message_delivery_status)
-    monkeypatch.setattr(waha_worker.time, "sleep", lambda seconds: sleeps.append(seconds))
+    with pytest.raises(RuntimeError, match="retry agendado"):
+        waha_worker._retry_waha_ack_after_missing_local_message(
+            FakeTask(),
+            db=object(),
+            task_data={},
+            audit_id=None,
+            message_id="true_000000000000002@lid_3EB0000000000000000001",
+        )
 
-    payload = waha_worker._update_waha_ack_delivery_status(
-        db=object(),
-        company_id=3,
-        message_id="true_000000000000002@lid_3EB0000000000000000001",
-        delivery_status="delivered",
-        ack_status=2,
-        ack_name="DEVICE",
-        retry_attempts=2,
-        retry_delay_seconds=0.01,
+    assert scheduled == [
+        {
+            "args": [{"waha_ack_retry_attempt": 1}],
+            "countdown": waha_worker.WAHA_ACK_RETRY_DELAYS_SECONDS[0],
+        }
+    ]
+
+
+def test_waha_ack_retry_stops_after_last_delay():
+    class FakeTask:
+        def retry(self, **kwargs):
+            raise AssertionError("nao deveria reagendar")
+
+    delays = waha_worker.WAHA_ACK_RETRY_DELAYS_SECONDS
+    assert (
+        waha_worker._retry_waha_ack_after_missing_local_message(
+            FakeTask(),
+            db=object(),
+            task_data={"waha_ack_retry_attempt": len(delays)},
+            audit_id=None,
+            message_id="true_000000000000002@lid_3EB0000000000000000001",
+        )
+        is False
     )
 
-    assert payload["status"] == "delivered"
-    assert len(calls) == 2
-    assert sleeps == [0.01]
+
 
 
 def test_extract_waha_reply_to_uses_safe_preview():

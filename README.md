@@ -40,6 +40,7 @@ O roteiro público foi organizado para que a instalação parta de um banco vazi
 6. [Deploy no servidor](docs/public/06-deploy.md)
 7. [Solução de problemas](docs/public/07-troubleshooting.md)
 8. [Checklist pós-clone](docs/public/08-checklist-pos-clone.md)
+9. [WhatsApp: WAHA ou API oficial](docs/public/09-whatsapp.md)
 
 O [índice da documentação pública](docs/public/README.md) também explica a ordem recomendada.
 

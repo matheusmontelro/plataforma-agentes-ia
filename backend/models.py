@@ -2,7 +2,8 @@
 
 from sqlalchemy import (
     Column, Integer, BigInteger, String, Text, Boolean, Numeric, Enum, Float, Date, Time, DateTime,
-    ForeignKey, TIMESTAMP, func, UniqueConstraint, CheckConstraint, Index, JSON, text, ARRAY
+    ForeignKey, ForeignKeyConstraint, PrimaryKeyConstraint, TIMESTAMP, func, UniqueConstraint,
+    CheckConstraint, Index, JSON, text, ARRAY
 )
 from sqlalchemy.orm import relationship, backref
 from backend.db import Base
@@ -74,6 +75,22 @@ class Company(Base):
     clients_association = relationship("ClientCompany", back_populates="company")
     users = relationship("User", back_populates="company")
     pipelines = relationship("Pipeline", back_populates="company", cascade="all, delete-orphan")
+    whatsapp_cloud_integration = relationship(
+        "WhatsAppCloudIntegration",
+        back_populates="company",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+    whatsapp_channel_accounts = relationship(
+        "WhatsAppChannelAccount",
+        back_populates="company",
+        viewonly=True,
+    )
+    whatsapp_conversations = relationship(
+        "WhatsAppConversation",
+        back_populates="company",
+        viewonly=True,
+    )
 
 class Client(Base):
     __tablename__ = "clients"
@@ -104,6 +121,11 @@ class Client(Base):
     companies = relationship("ClientCompany", back_populates="client")
     users = relationship("User", back_populates="client")
     user_sessions = relationship("UserSession")
+    whatsapp_conversations = relationship(
+        "WhatsAppConversation",
+        back_populates="client",
+        viewonly=True,
+    )
 
 class ClientCompany(Base):
     __tablename__ = 'client_companies'
@@ -215,9 +237,24 @@ class Message(Base):
     delivery_status_updated_at = Column(TIMESTAMP(timezone=True), nullable=True)
     reply_to = Column(JSONB, nullable=True)
     reactions = Column(JSONB, server_default=text("'[]'::jsonb"), nullable=False)
+    conversation_id = Column(
+        BigInteger,
+        ForeignKey("whatsapp_conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     client = relationship("Client", back_populates="messages")
     company = relationship("Company", foreign_keys=[company_id])
+    conversation = relationship("WhatsAppConversation", back_populates="messages")
+
+    __table_args__ = (
+        Index(
+            "idx_messages_conversation_timestamp_id",
+            "conversation_id",
+            "timestamp",
+            "id",
+        ),
+    )
 
 class Contact(Base):
     __tablename__ = "contacts"
@@ -237,9 +274,20 @@ class Contact(Base):
 
     # Relationship to tags via junction table
     contact_tags = relationship("ContactTag", back_populates="contact", cascade="all, delete-orphan")
+    whatsapp_conversations = relationship(
+        "WhatsAppConversation",
+        back_populates="contact",
+        viewonly=True,
+    )
 
     __table_args__ = (
         UniqueConstraint('client_id', 'phone', name='uq_contact_client_phone'),
+        UniqueConstraint(
+            'id',
+            'client_id',
+            'company_id',
+            name='uq_contacts_id_client_company',
+        ),
     )
 
 
@@ -2127,4 +2175,382 @@ class WhatsAppCampaignExecution(Base):
         Index('idx_whatsapp_campaign_exec_contact', 'contact_id'),
         Index('idx_whatsapp_campaign_exec_status', 'status'),
         UniqueConstraint('campaign_id', 'contact_id', name='uq_whatsapp_campaign_contact'),
+    )
+
+
+class WhatsAppCloudIntegration(Base):
+    """Credenciais e ativos da Cloud API oficial, isolados por empresa."""
+
+    __tablename__ = "whatsapp_cloud_integrations"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    company_id = Column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    business_id = Column(String(128), nullable=False)
+    waba_id = Column(String(128), nullable=False)
+    phone_number_id = Column(String(128), nullable=False)
+    display_phone_number = Column(String(64), nullable=True)
+    verified_name = Column(String(255), nullable=True)
+    access_token_encrypted = Column(Text, nullable=False)
+    registration_pin_encrypted = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, server_default="pending")
+    webhook_subscription_status = Column(
+        String(30),
+        nullable=False,
+        server_default="pending",
+    )
+    token_expires_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    last_validated_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    last_error = Column(Text, nullable=True)
+    # ``metadata`` is reserved by SQLAlchemy's declarative API, so the Python
+    # attribute has a domain-specific name while preserving the DB contract.
+    integration_metadata = Column(
+        "metadata",
+        JSONB,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+    )
+    created_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    company = relationship("Company", back_populates="whatsapp_cloud_integration")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id",
+            name="uq_whatsapp_cloud_integrations_company",
+        ),
+        UniqueConstraint(
+            "phone_number_id",
+            name="uq_whatsapp_cloud_integrations_phone_number",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'active', 'invalid', 'error', 'disconnected')",
+            name="chk_whatsapp_cloud_integrations_status",
+        ),
+        CheckConstraint(
+            "webhook_subscription_status IN ('pending', 'subscribed', 'error')",
+            name="chk_whatsapp_cloud_integrations_webhook_status",
+        ),
+        Index("idx_whatsapp_cloud_integrations_company", "company_id"),
+        Index("idx_whatsapp_cloud_integrations_waba", "waba_id"),
+        Index("idx_whatsapp_cloud_integrations_status", "status"),
+    )
+
+
+class WhatsAppChannelAccount(Base):
+    """Identidade estável de um número/sessão usado como canal do WhatsApp.
+
+    Credenciais continuam nas configurações específicas de cada provider. Esta
+    tabela existe para que o histórico permaneça identificável mesmo depois de
+    uma integração operacional ser desconectada.
+    """
+
+    __tablename__ = "whatsapp_channel_accounts"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    company_id = Column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider = Column(String(30), nullable=False)
+    external_account_id = Column(String(255), nullable=False)
+    display_phone_number = Column(String(64), nullable=True)
+    display_name = Column(String(255), nullable=True)
+    created_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    company = relationship(
+        "Company",
+        back_populates="whatsapp_channel_accounts",
+        viewonly=True,
+    )
+    conversations = relationship(
+        "WhatsAppConversation",
+        back_populates="channel_account",
+        viewonly=True,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "company_id",
+            name="uq_whatsapp_channel_accounts_id_company",
+        ),
+        UniqueConstraint(
+            "company_id",
+            "provider",
+            "external_account_id",
+            name="uq_whatsapp_channel_accounts_identity",
+        ),
+        CheckConstraint(
+            "provider IN ('waha', 'meta_cloud', 'legacy')",
+            name="chk_whatsapp_channel_accounts_provider",
+        ),
+        Index(
+            "idx_whatsapp_channel_accounts_company_provider",
+            "company_id",
+            "provider",
+        ),
+    )
+
+
+class WhatsAppConversation(Base):
+    """Uma conversa de um contato em uma conta específica do WhatsApp."""
+
+    __tablename__ = "whatsapp_conversations"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    company_id = Column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    client_id = Column(
+        Integer,
+        ForeignKey("clients.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    contact_id = Column(Integer, nullable=False)
+    channel_account_id = Column(BigInteger, nullable=False)
+    last_message_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    unread_count = Column(Integer, nullable=False, server_default="0")
+    human_mode = Column(Boolean, nullable=False, server_default="false")
+    inbox_status = Column(String(10), nullable=False, server_default="open")
+    inbox_revision = Column(BigInteger, nullable=False, server_default="0")
+    closed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    archived = Column(Boolean, nullable=False, server_default="false")
+    archived_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    archived_by = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    archive_reason = Column(Text, nullable=True)
+    created_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    company = relationship(
+        "Company",
+        back_populates="whatsapp_conversations",
+        viewonly=True,
+    )
+    client = relationship(
+        "Client",
+        back_populates="whatsapp_conversations",
+        viewonly=True,
+    )
+    contact = relationship(
+        "Contact",
+        back_populates="whatsapp_conversations",
+        viewonly=True,
+    )
+    channel_account = relationship(
+        "WhatsAppChannelAccount",
+        back_populates="conversations",
+        viewonly=True,
+    )
+    archived_by_user = relationship("User", foreign_keys=[archived_by])
+    messages = relationship(
+        "Message",
+        back_populates="conversation",
+        passive_deletes=True,
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["contact_id", "client_id", "company_id"],
+            ["contacts.id", "contacts.client_id", "contacts.company_id"],
+            name="fk_whatsapp_conversations_contact_tenant",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["channel_account_id", "company_id"],
+            [
+                "whatsapp_channel_accounts.id",
+                "whatsapp_channel_accounts.company_id",
+            ],
+            name="fk_whatsapp_conversations_account_company",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "company_id",
+            "contact_id",
+            "channel_account_id",
+            name="uq_whatsapp_conversations_identity",
+        ),
+        CheckConstraint(
+            "unread_count >= 0",
+            name="chk_whatsapp_conversations_unread_count",
+        ),
+        Index(
+            "idx_whatsapp_conversations_company_archived_last_message",
+            "company_id",
+            "archived",
+            "last_message_at",
+        ),
+        Index("idx_whatsapp_conversations_contact", "contact_id"),
+        Index(
+            "idx_whatsapp_conversations_channel_account",
+            "channel_account_id",
+        ),
+    )
+
+
+class MetaWhatsAppCustomerWindow(Base):
+    """Janela de atendimento de 24h por contato e número da Cloud API."""
+
+    __tablename__ = "meta_whatsapp_customer_windows"
+
+    company_id = Column(
+        BigInteger,
+        ForeignKey("companies.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    phone_number_id = Column(String(32), nullable=False)
+    contact_phone = Column(String(20), nullable=False)
+    last_customer_message_id = Column(String(255), nullable=False)
+    last_customer_message_at = Column(TIMESTAMP(timezone=True), nullable=False)
+    created_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "company_id",
+            "phone_number_id",
+            "contact_phone",
+            name="pk_meta_whatsapp_customer_windows",
+        ),
+    )
+
+
+class AgentWorkforceConversationMemory(Base):
+    """Durable Agents SDK session metadata for one workforce conversation."""
+
+    __tablename__ = "agent_workforce_conversation_memory"
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    session_key = Column(String(96), nullable=False)
+    company_id = Column(BigInteger, ForeignKey("companies.id", ondelete="CASCADE"), nullable=False)
+    workforce_id = Column(
+        Integer,
+        ForeignKey("agent_workforces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel = Column(String(30), server_default="whatsapp", nullable=False)
+    contact_phone = Column(String(64), nullable=False)
+
+    summary_text = Column(Text, nullable=True)
+    business_state = Column(JSON, server_default="{}", nullable=False)
+    bootstrap_key = Column(String(128), nullable=True)
+    bootstrap_completed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    compacted_at = Column(TIMESTAMP(timezone=True), nullable=True)
+
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        TIMESTAMP(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    company = relationship("Company")
+    workforce = relationship("AgentWorkforce")
+    items = relationship(
+        "AgentWorkforceConversationItem",
+        back_populates="memory",
+        cascade="all, delete-orphan",
+        order_by="AgentWorkforceConversationItem.id",
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "session_key",
+            name="uq_aw_conversation_memory_session_key",
+        ),
+        UniqueConstraint(
+            "company_id",
+            "workforce_id",
+            "channel",
+            "contact_phone",
+            name="uq_aw_conversation_memory_identity",
+        ),
+        Index(
+            "idx_aw_conversation_memory_lookup",
+            "company_id",
+            "workforce_id",
+            "channel",
+            "contact_phone",
+        ),
+        Index("idx_aw_conversation_memory_updated", "updated_at"),
+    )
+
+
+class AgentWorkforceConversationItem(Base):
+    """One serialized Agents SDK input item belonging to a durable session."""
+
+    __tablename__ = "agent_workforce_conversation_items"
+
+    id = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        primary_key=True,
+        autoincrement=True,
+    )
+    memory_id = Column(
+        BigInteger,
+        ForeignKey("agent_workforce_conversation_memory.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    item_data = Column(JSON, nullable=False)
+    source = Column(String(30), server_default="sdk", nullable=False)
+    created_at = Column(TIMESTAMP(timezone=True), server_default=func.now(), nullable=False)
+
+    memory = relationship("AgentWorkforceConversationMemory", back_populates="items")
+
+    __table_args__ = (
+        Index("idx_aw_conversation_items_memory", "memory_id", "id"),
     )
