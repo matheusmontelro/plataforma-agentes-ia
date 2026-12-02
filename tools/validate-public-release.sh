@@ -36,6 +36,12 @@ if [[ -n "$commercial_provider_matches" ]]; then
 fi
 
 [[ ! -e frontend/src/pages/Register.tsx ]] || fail 'tela de autocadastro continua rastreada'
+
+private_brand_matches="$(git grep -n -E '/opt/agentive|app\.agentive\.com\.br' -- . ':(exclude)tools/validate-public-release.sh' || true)"
+if [[ -n "$private_brand_matches" ]]; then
+  printf '%s\n' "$private_brand_matches" >&2
+  fail 'marca ou caminho de infraestrutura privada continua rastreado'
+fi
 self_registration_matches="$(git grep -n -E '(/auth)?/register([^[:alnum:]_-]|$)' -- . ':(exclude)tools/validate-public-release.sh' || true)"
 if [[ -n "$self_registration_matches" ]]; then
   printf '%s\n' "$self_registration_matches" >&2

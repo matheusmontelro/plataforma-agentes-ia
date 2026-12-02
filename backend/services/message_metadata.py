@@ -11,6 +11,15 @@ logger = logging.getLogger(__name__)
 
 DeliveryStatus = Optional[str]
 
+DELIVERY_STATUS_ACK = {
+    "sending": 0,
+    "sent": 1,
+    "delivered": 2,
+    "read": 3,
+    "played": 4,
+    "failed": -1,
+}
+
 
 def _as_dict(value: Any) -> Dict[str, Any]:
     if isinstance(value, dict):
@@ -349,6 +358,36 @@ def update_message_delivery_status(
     if publish:
         publish_metadata_update(company_id, payload)
     return payload
+
+
+def mark_local_message_delivery_failed(
+    db: Session,
+    *,
+    company_id: int,
+    message_db_id: int,
+) -> bool:
+    """Marca uma tentativa local sem ID do provedor como falha terminal."""
+
+    row = db.execute(text("""
+        UPDATE messages
+        SET delivery_status = 'failed',
+            delivery_ack = :failed_ack,
+            delivery_status_updated_at = CURRENT_TIMESTAMP
+        WHERE id = :message_db_id
+          AND company_id = :company_id
+          AND zapi_message_id IS NULL
+          AND (
+                delivery_status = 'sending'
+                OR (delivery_status = 'failed' AND delivery_ack IS NULL)
+              )
+        RETURNING id
+    """), {
+        "message_db_id": message_db_id,
+        "company_id": company_id,
+        "failed_ack": DELIVERY_STATUS_ACK["failed"],
+    }).fetchone()
+    db.commit()
+    return row is not None
 
 
 def update_message_reactions(

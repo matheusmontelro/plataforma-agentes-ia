@@ -12,6 +12,7 @@ Este guia foi escrito para uma clonagem nova, sem banco de dados herdado e sem a
 | 6 | [Deploy](06-deploy.md) | aplicação servida com HTTPS e serviços isolados |
 | 7 | [Troubleshooting](07-troubleshooting.md) | diagnóstico dos erros mais comuns |
 | 8 | [Checklist pós-clone](08-checklist-pos-clone.md) | evidências de que a instalação está íntegra |
+| 9 | [WhatsApp](09-whatsapp.md) | provider escolhido: WAHA ou API oficial |
 
 ## Contratos importantes
 
@@ -19,7 +20,7 @@ Este guia foi escrito para uma clonagem nova, sem banco de dados herdado e sem a
 - O histórico público começa em uma única migration: `backend/alembic/versions/0001_initial_public_schema.py`.
 - Use `alembic upgrade head` em um banco vazio. Não use `Base.metadata.create_all()` como substituto.
 - Redis é obrigatório para o startup do backend e para eventos em tempo real; Celery é necessário para filas e automações assíncronas.
-- WAHA é uma integração separada. O painel e o banco podem ser preparados antes de conectar uma sessão do WhatsApp.
+- O WhatsApp tem dois providers, escolhidos por empresa na interface: WAHA (auto-hospedado, QR Code) ou WhatsApp Cloud API oficial da Meta. Veja [`09-whatsapp.md`](09-whatsapp.md).
 - Não existe usuário nem senha padrão. O primeiro administrador é criado com um comando interativo e senha oculta.
 - Não existe autocadastro público. Novas contas e workspaces são criados por usuários autorizados.
 - O frontend usa rotas de API no mesmo domínio. Em desenvolvimento, o Vite faz o proxy; em produção, o proxy é responsabilidade do Nginx ou equivalente.

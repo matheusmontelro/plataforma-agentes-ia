@@ -8431,3 +8431,220 @@ export async function getLeadsNextTasksBatch(phones: string[]): Promise<any[]> {
     return [];
   }
 }
+
+// ==========================================================
+// WhatsApp Cloud API (Meta) - provider oficial
+// ==========================================================
+
+export type WhatsAppTemplateHeaderMediaType = 'image' | 'video' | 'document';
+
+export interface WhatsAppTemplateButton {
+  type: string;
+  text: string;
+  url?: string;
+  phone_number?: string;
+  example?: string[];
+}
+
+export type WhatsAppCloudWebhookStatus =
+  | 'not_configured'
+  | 'pending'
+  | 'subscribed'
+  | 'error';
+
+export interface WhatsAppTemplateComponent {
+  type: string;
+  text?: string;
+  format?: string;
+  buttons?: WhatsAppTemplateButton[];
+  example?: unknown;
+  [key: string]: unknown;
+}
+
+export type WhatsAppTemplateButtonType = 'QUICK_REPLY' | 'URL' | 'PHONE_NUMBER';
+
+export interface CreateWhatsAppTemplateButton extends WhatsAppTemplateButton {
+  type: WhatsAppTemplateButtonType;
+}
+
+export interface WhatsAppTemplateMediaUpload {
+  handle: string;
+  mime_type: string;
+  file_name: string;
+  file_size: number;
+}
+
+export interface CompleteWhatsAppCloudSignupPayload {
+  code: string;
+  business_id: string;
+  waba_id: string;
+  phone_number_id: string;
+  coexistence?: boolean;
+}
+
+const normalizeWhatsAppTemplate = (template: Record<string, unknown>): WhatsAppTemplate => ({
+  id: template.id !== null && template.id !== undefined ? String(template.id) : null,
+  name: String(template.name || ''),
+  status: String(template.status || ''),
+  category: String(template.category || ''),
+  language: String(template.language || template.language_code || ''),
+  parameter_format: String(template.parameter_format || 'POSITIONAL'),
+  supported: template.supported !== false,
+  unsupported_reason: typeof template.unsupported_reason === 'string'
+    ? template.unsupported_reason
+    : null,
+  rejected_reason: typeof template.rejected_reason === 'string'
+    ? template.rejected_reason
+    : typeof template.rejection_reason === 'string'
+      ? template.rejection_reason
+      : null,
+  variables: Array.isArray(template.variables)
+    ? template.variables.map((variable) => String(variable))
+    : [],
+  components: Array.isArray(template.components)
+    ? template.components.filter((component): component is WhatsAppTemplateComponent => Boolean(component && typeof component === 'object'))
+    : [],
+});
+
+export type WhatsAppCloudStatus =
+  | 'not_configured'
+  | 'pending'
+  | 'active'
+  | 'invalid'
+  | 'error'
+  | 'disconnected';
+
+export interface WhatsAppCloudConnection {
+  configured: boolean;
+  status: WhatsAppCloudStatus;
+  webhook_subscription_status: WhatsAppCloudWebhookStatus;
+  business_id?: string | null;
+  waba_id?: string | null;
+  phone_number_id?: string | null;
+  display_phone_number?: string | null;
+  verified_name?: string | null;
+  profile_picture_url?: string | null;
+  token_expires_at?: string | null;
+  last_validated_at?: string | null;
+  last_error?: string | null;
+  coexistence: boolean;
+}
+
+export interface WhatsAppCloudBootstrap {
+  available: boolean;
+  app_id: string | null;
+  configuration_id: string | null;
+  graph_api_version: string;
+  callback_url: string | null;
+  missing_configuration: string[];
+}
+
+export type WhatsAppTemplateCategory = 'MARKETING' | 'UTILITY';
+
+export type WhatsAppTemplateHeaderFormat = 'NONE' | 'TEXT' | 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+
+export type WhatsAppTemplateParameterFormat = 'POSITIONAL' | 'NAMED';
+
+export type WhatsAppTemplateParameters = string[] | Record<string, string>;
+
+export interface WhatsAppTemplate {
+  id?: string | null;
+  name: string;
+  status: string;
+  category: string;
+  language: string;
+  parameter_format?: string;
+  variables?: string[];
+  components: WhatsAppTemplateComponent[];
+  supported: boolean;
+  unsupported_reason?: string | null;
+  rejected_reason?: string | null;
+}
+
+export interface CreateWhatsAppTemplatePayload {
+  name: string;
+  category: WhatsAppTemplateCategory;
+  language: string;
+  parameter_format: WhatsAppTemplateParameterFormat;
+  body: {
+    text: string;
+    examples: WhatsAppTemplateParameters;
+  };
+  header?: {
+    format: Exclude<WhatsAppTemplateHeaderFormat, 'NONE'>;
+    text?: string;
+    examples?: WhatsAppTemplateParameters;
+    media_handle?: string;
+  };
+  footer?: string;
+  buttons?: CreateWhatsAppTemplateButton[];
+}
+
+export async function getWhatsAppCloudConnection(): Promise<WhatsAppCloudConnection> {
+  const response = await api.get('/api/integrations/whatsapp-cloud');
+  return response.data;
+}
+
+export async function getWhatsAppCloudBootstrap(): Promise<WhatsAppCloudBootstrap> {
+  const response = await api.get('/api/integrations/whatsapp-cloud/bootstrap');
+  return response.data;
+}
+
+export async function completeWhatsAppCloudSignup(
+  payload: CompleteWhatsAppCloudSignupPayload,
+): Promise<WhatsAppCloudConnection> {
+  const response = await api.post('/api/integrations/whatsapp-cloud/complete', payload);
+  return response.data;
+}
+
+export async function validateWhatsAppCloudConnection(): Promise<WhatsAppCloudConnection> {
+  const response = await api.post('/api/integrations/whatsapp-cloud/validate');
+  return response.data;
+}
+
+export async function disconnectWhatsAppCloud(): Promise<WhatsAppCloudConnection> {
+  const response = await api.delete('/api/integrations/whatsapp-cloud');
+  return response.data;
+}
+
+export async function getWhatsAppTemplates(
+  options: { status?: string } = {},
+): Promise<WhatsAppTemplate[]> {
+  const response = await api.get('/api/integrations/whatsapp-cloud/templates', {
+    params: options.status ? { status: options.status } : undefined,
+  });
+  const payload = response.data;
+  const rawTemplates = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.templates)
+      ? payload.templates
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : [];
+
+  return rawTemplates
+    .filter((template: unknown): template is Record<string, unknown> => Boolean(template && typeof template === 'object'))
+    .map(normalizeWhatsAppTemplate)
+    .filter((template) => template.name && template.language);
+}
+
+export async function createWhatsAppTemplate(
+  payload: CreateWhatsAppTemplatePayload,
+): Promise<WhatsAppTemplate> {
+  const response = await api.post('/api/integrations/whatsapp-cloud/templates', payload);
+  const rawTemplate = response.data?.template ?? response.data?.data ?? response.data;
+  if (!rawTemplate || typeof rawTemplate !== 'object' || Array.isArray(rawTemplate)) {
+    throw new Error('A Meta não retornou os dados do template criado.');
+  }
+  return normalizeWhatsAppTemplate(rawTemplate as Record<string, unknown>);
+}
+
+export async function uploadWhatsAppTemplateMedia(file: File): Promise<WhatsAppTemplateMediaUpload> {
+  const formData = new FormData();
+  formData.append('file', file, file.name);
+  const response = await api.post(
+    '/api/integrations/whatsapp-cloud/template-media',
+    formData,
+  );
+  return response.data;
+}
